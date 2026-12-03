@@ -60,7 +60,7 @@ DISPLAY_MODES = frozenset({"row", "tile"})
 CARD_SHAPES = frozenset({"cut", "square", "rounded"})
 CALENDAR_INITIAL_VIEWS = frozenset({"dayGridMonth", "listWeek"})
 WEATHER_FORECAST_TYPES = frozenset({"daily", "hourly", "twice_daily"})
-THEMES = frozenset({"pickle_rick", "futurama_bender", "hal_9000", "butler_neon", "holographic_interface", "violet_hologram", "biofects_hud", "companion", "butler", "simpsons_homer", "simpsons_marge", "simpsons_bart", "simpsons_lisa", "simpsons_maggie"})
+THEMES = frozenset({"santa_claus", "santa_claus__plain", "pickle_rick", "futurama_bender", "hal_9000", "butler_neon", "holographic_interface", "violet_hologram", "biofects_hud", "companion", "butler", "simpsons_homer", "simpsons_marge", "simpsons_bart", "simpsons_lisa", "simpsons_maggie"})
 THEMES = THEMES | frozenset(
     f"simpsons_{character}__{background}"
     for character in ("homer", "marge", "bart", "lisa", "maggie")

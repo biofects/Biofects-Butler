@@ -893,3 +893,11 @@ def test_pickle_rick_backgrounds_preserve_layout(theme):
     restored = module.parse_dashboard_profile(profile.as_dict())
     assert restored.screens == profile.screens
     assert restored.screens[0].command_layout == "orbital"
+
+
+@pytest.mark.parametrize("theme", ["santa_claus", "santa_claus__plain"])
+def test_santa_backgrounds_are_accepted(theme):
+    module = load_profiles_module()
+    payload = valid_profile()
+    payload["theme"] = theme
+    assert module.parse_dashboard_profile(payload).theme == theme

@@ -24,7 +24,7 @@ Biofects Butler is the Home Assistant integration for the Biofects Butler Androi
 
 After setup, administrators can open **Butler Dashboards** from the Home Assistant sidebar.
 
-For Android 1.0.0, use Home Assistant integration 1.0.0. The Android release notes state the minimum compatible integration version. [Android downloads](https://github.com/biofects/Biofects-Butler-Releases/releases/latest)
+For the Santa Claus theme in Android 1.1.0, update the Home Assistant integration to 1.1.0. In **Butler Dashboards → Displays**, select **Santa Claus · North Pole** or **Santa Claus · Plain background**. The Android release notes state the minimum compatible integration version. [Android downloads](https://github.com/biofects/Biofects-Butler-Releases/releases/latest)
 
 ## Optional Piper voices
 
