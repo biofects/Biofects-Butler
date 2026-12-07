@@ -57,7 +57,7 @@ const SLOT_LABELS = {
 
 const SECTION_TYPES = [
   "status_overview", "orbital_menu", "entity_controls", "security", "climate",
-  "cameras", "media", "events", "weather", "power", "quick_commands", "form", "calendar_form", "recipe_browser", "assistant", "heading", "text", "image",
+  "cameras", "doorbell_visits", "media", "events", "weather", "power", "quick_commands", "form", "calendar_form", "recipe_browser", "assistant", "heading", "text", "image",
 ];
 const ACTION_TYPES = ["more_info", "toggle", "activate", "navigate", "call_service"];
 const BINDING_ROLES = [
@@ -101,6 +101,8 @@ class BiofectsButlerPanel extends HTMLElement {
   set hass(value) {
     const firstConnection = !this._hass;
     this._hass = value;
+    const visitBoard = this.shadowRoot.querySelector("butler-doorbell-visits");
+    if (visitBoard && customElements.get("butler-doorbell-visits")) visitBoard.hass = value;
     if (firstConnection && this.isConnected) this._load();
     this._updateSelectors();
   }
@@ -193,6 +195,12 @@ class BiofectsButlerPanel extends HTMLElement {
       <datalist id="mdi-icon-options">${this._mdiIcons.map((icon) => `<option value="${escapeHtml(icon)}"></option>`).join("")}</datalist>`;
     this.shadowRoot.querySelector(".canvas-options")?.addEventListener("toggle", (event) => { this._canvasOptionsOpen = event.target.open; });
     this.shadowRoot.querySelector(".visual-advanced")?.addEventListener("toggle", (event) => { this._panelAdvancedOpen = event.target.open; });
+    if (this.shadowRoot.querySelector("butler-doorbell-visits")) {
+      import("./butler-doorbell-visits.js?v=1").then(() => {
+        const board = this.shadowRoot.querySelector("butler-doorbell-visits");
+        if (board) board.hass = this._hass;
+      });
+    }
     this._wireImport();
     this._wireQuickCommandPanels();
     this._clarifyPopupDetails();
@@ -347,6 +355,7 @@ class BiofectsButlerPanel extends HTMLElement {
         ${screen.composition === "radial_command_overview" ? `<div class="field"><label>COMMAND CENTER ARRANGEMENT</label><select data-screen="${screenIndex}" data-field="command_layout">${Object.entries({console: "Console — compact assistant, wide home status", orbital: "Original — centered assistant with side menus", observatory: "Observatory — large projection, stacked instruments", wings: "Wings — status rail and information flank the assistant"}).map(([value, title]) => `<option value="${value}" ${(screen.command_layout && screen.command_layout !== "theme_default" ? screen.command_layout : "orbital") === value ? "selected" : ""}>${title}</option>`).join("")}</select><small>Home Assistant controls this arrangement for every display theme. Phone layouts stack to fit.</small></div>` : ""}
         </details>
         ${screen.composition !== "freeform_grid" ? this._simplePanelControls(screen, screenIndex, activeSection) : ""}
+        ${screen.sections.some((section) => section.type === "doorbell_visits") ? "<butler-doorbell-visits></butler-doorbell-visits>" : ""}
         ${this._layoutPreview(screen, screenIndex, activeSection)}
         <div class="panel-picker"><div class="panel-picker-heading"><strong>PANELS</strong><small>Select one to edit</small></div><div class="panel-picker-list">${screen.sections.map((section) => `<button class="panel-picker-item ${section === activeSection ? "selected" : ""}" data-action="select-panel" data-panel-slot="${escapeHtml(section.slot)}"><ha-icon icon="mdi:view-grid-outline"></ha-icon><span>${escapeHtml(section.title || this._slotLabel(section.slot, screen))}</span><small>${escapeHtml(label(section.type))}</small></button>`).join("")}</div></div>
         <details class="add-panel"><summary>Add panel</summary><div class="panel-toolbar">${screen.composition === "freeform_grid"
@@ -638,6 +647,7 @@ class BiofectsButlerPanel extends HTMLElement {
     if (cards) return `<span class="preview-content-list">${cards}</span>${bindings.length > 5 ? `<small>+${bindings.length - 5} more cards · scroll on device</small>` : ""}`;
     const actions = (section.actions || []).filter((action) => action.type !== "navigate");
     if (actions.length) return `<span class="preview-content-list">${actions.slice(0, 4).map((action) => `<span class="preview-command"><ha-icon icon="${escapeHtml(action.icon || "mdi:play-circle-outline")}"></ha-icon>${escapeHtml(action.name || action.service || action.target_id || "Action")}</span>`).join("")}</span>`;
+    if (section.type === "doorbell_visits") return "<small>Doorbell recordings and captions</small>";
     if (section.type === "events") return `<small>Upcoming calendar events</small>`;
     if (section.type === "media") return `<small>Media player information</small>`;
     return `<small>Add cards to this panel</small>`;

@@ -35,6 +35,7 @@ SECTION_TYPES = frozenset(
         "security",
         "climate",
         "cameras",
+        "doorbell_visits",
         "media",
         "events",
         "weather",

@@ -96,3 +96,19 @@ In Butler Dashboards → Customize, select a page and use **Selected panel** to 
 Select a card and use **Move card up / down** to change its reading order, or **Move to panel** to relocate it with its actions. **Save changes** applies the selected profile to its assigned displays; changes remain in the editor until saved.
 
 `NODE_PATH=<playwright-install>/node_modules node tools/test-simple-editor.cjs` checks panel selection, positioning, sizes, undo, card ordering, saving, and mobile overflow. Use `BUTLER_BROWSER=webkit` to run the same checks with WebKit when its browser and host libraries are installed.
+
+
+## Doorbell visits in Butler Dashboards
+
+In Butler Dashboards, open **Customize**, choose a **Camera & Security** screen, and set its **Recent Events** slot to **Doorbell Visits**. Save the profile. The browser panel shows recent visits on the left and plays the selected Frigate excerpt beside its LLM Vision caption. The panel uses the signed-in Home Assistant user's camera permissions.
+
+Configure LLM Vision with a vision provider and store your doorbell automations' results in its timeline. Enable continuous recording for these cameras in Frigate. The clip service uses Frigate's internal API at `http://127.0.0.1:15000/api`; for Frigate and host-networked Home Assistant on the same Docker host, publish `127.0.0.1:15000:5000` on the Frigate container. Keep that port bound to loopback. Home Assistant needs FFmpeg with H.264 encoding.
+
+Map a Home Assistant camera entity to its Frigate camera name in `configuration.yaml`, then restart Home Assistant.
+
+```yaml
+biofects_butler:
+  doorbell_cameras:
+    camera.front_door: front_door
+    camera.side_door: side_door
+```
