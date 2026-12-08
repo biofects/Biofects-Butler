@@ -29,6 +29,7 @@ def install_status_stubs(
     helpers = ModuleType("homeassistant.helpers")
     config_validation = ModuleType("homeassistant.helpers.config_validation")
     config_validation.config_entry_only_config_schema = lambda domain: {domain: {}}
+    config_validation.entity_id = str
     entity_registry = ModuleType("homeassistant.helpers.entity_registry")
     entity_registry.EntityRegistry = object
     entity_registry.EVENT_ENTITY_REGISTRY_UPDATED = "entity_registry_updated"

@@ -37,6 +37,9 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_get_dashboard_profiles)
     websocket_api.async_register_command(hass, websocket_convert_lovelace_yaml)
     websocket_api.async_register_command(hass, websocket_save_dashboard_profile)
+    websocket_api.async_register_command(hass, websocket_get_profile_drafts)
+    websocket_api.async_register_command(hass, websocket_save_profile_draft)
+    websocket_api.async_register_command(hass, websocket_restore_profile)
     websocket_api.async_register_command(hass, websocket_delete_dashboard_profile)
     websocket_api.async_register_command(hass, websocket_register_display)
     websocket_api.async_register_command(hass, websocket_delete_display)
@@ -177,10 +180,69 @@ def websocket_convert_lovelace_yaml(
     connection.send_result(msg["id"], {"panel": panel})
 
 
+def _editor_allowed(connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> bool:
+    if connection.user.is_admin:
+        return True
+    connection.send_error(msg["id"], "unauthorized", "Administrator access is required")
+    return False
+
+
+@callback
+@websocket_api.websocket_command({vol.Required("type"): "biofects_butler/get_profile_drafts"})
+def websocket_get_profile_drafts(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any],
+) -> None:
+    if not _editor_allowed(connection, msg):
+        return
+    store = _profile_store(hass)
+    connection.send_result(msg["id"], {
+        "drafts": [draft.as_dict() for draft in store.drafts],
+        "restorable_profile_ids": store.restorable_profile_ids,
+    })
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "biofects_butler/save_profile_draft",
+    vol.Required("profile"): dict,
+})
+@websocket_api.async_response
+async def websocket_save_profile_draft(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any],
+) -> None:
+    if not _editor_allowed(connection, msg):
+        return
+    try:
+        profile = await _profile_store(hass).async_save_draft(msg["profile"])
+    except ProfileValidationError as error:
+        _send_profile_error(connection, msg, error)
+        return
+    connection.send_result(msg["id"], {"profile": profile.as_dict()})
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "biofects_butler/restore_profile",
+    vol.Required("profile_id"): vol.All(str, vol.Strip),
+})
+@websocket_api.async_response
+async def websocket_restore_profile(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any],
+) -> None:
+    if not _editor_allowed(connection, msg):
+        return
+    try:
+        profile = await _profile_store(hass).async_restore(msg["profile_id"])
+    except ProfileValidationError as error:
+        _send_profile_error(connection, msg, error)
+        return
+    connection.send_result(msg["id"], {"profile": profile.as_dict()})
+    async_dispatcher_send(hass, SIGNAL_PROFILES_UPDATED)
+
+
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "biofects_butler/save_dashboard_profile",
         vol.Required("profile"): dict,
+        vol.Optional("expected"): dict,
     }
 )
 @websocket_api.async_response
@@ -190,8 +252,10 @@ async def websocket_save_dashboard_profile(
     msg: dict[str, Any],
 ) -> None:
     """Validate and persist one complete dashboard profile."""
+    if not _editor_allowed(connection, msg):
+        return
     try:
-        profile = await _profile_store(hass).async_upsert(msg["profile"])
+        profile = await _profile_store(hass).async_upsert(msg["profile"], msg.get("expected"))
     except ProfileValidationError as error:
         _send_profile_error(connection, msg, error)
         return
@@ -212,6 +276,8 @@ async def websocket_delete_dashboard_profile(
     msg: dict[str, Any],
 ) -> None:
     """Delete a non-default dashboard profile."""
+    if not _editor_allowed(connection, msg):
+        return
     try:
         await _profile_store(hass).async_delete(msg["profile_id"])
     except ProfileValidationError as error:
@@ -318,9 +384,13 @@ def websocket_subscribe_dashboard_profiles(
 
     @callback
     def send_profiles(*_: Any) -> None:
-        connection.send_message(
-            websocket_api.event_message(msg["id"], _profiles_payload(hass))
-        )
+        snapshot = _profiles_payload(hass)
+        store = _profile_store(hass)
+        snapshot["assignments"] = {
+            display_id: store.for_display(display_id).profile_id
+            for display_id in snapshot["assignments"]
+        }
+        connection.send_message(websocket_api.event_message(msg["id"], snapshot))
 
     connection.subscriptions[msg["id"]] = async_dispatcher_connect(
         hass, SIGNAL_PROFILES_UPDATED, send_profiles

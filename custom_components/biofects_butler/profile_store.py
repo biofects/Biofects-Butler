@@ -23,6 +23,7 @@ from .profiles import (
     ProfileValidationError,
     THEMES,
     parse_dashboard_profile,
+    restore_display_theme,
 )
 
 _DISPLAY_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}$")
@@ -110,12 +111,22 @@ class DashboardProfileStore:
         self._displays: dict[str, DisplayRegistration] = {}
         self._assignments: dict[str, str] = {}
         self._display_themes: dict[str, str] = {}
+        self._drafts: dict[str, DashboardProfile] = {}
+        self._previous: dict[str, DashboardProfile] = {}
         self._mutation_lock = asyncio.Lock()
 
     @property
     def profiles(self) -> tuple[DashboardProfile, ...]:
         """Return the current valid profiles in stable ID order."""
         return tuple(self._profiles[key] for key in sorted(self._profiles))
+
+    @property
+    def drafts(self) -> tuple[DashboardProfile, ...]:
+        return tuple(self._drafts[key] for key in sorted(self._drafts))
+
+    @property
+    def restorable_profile_ids(self) -> list[str]:
+        return sorted(self._previous)
 
     @property
     def assignments(self) -> dict[str, str]:
@@ -144,6 +155,8 @@ class DashboardProfileStore:
         self._displays = {}
         self._assignments = {}
         self._display_themes = {}
+        self._drafts = {}
+        self._previous = {}
         stored = await self._store.async_load()
         if not isinstance(stored, Mapping):
             return
@@ -176,6 +189,17 @@ class DashboardProfileStore:
                     recovered = True
         elif profiles is not None:
             recovered = True
+
+        for key, destination in (("drafts", self._drafts), ("previous", self._previous)):
+            records = stored.get(key, ())
+            if not isinstance(records, list):
+                continue
+            for payload in records:
+                try:
+                    saved = parse_dashboard_profile(payload)
+                except (ProfileValidationError, TypeError):
+                    continue
+                destination[saved.profile_id] = saved
 
         displays = stored.get("displays")
         if isinstance(displays, list):
@@ -224,6 +248,9 @@ class DashboardProfileStore:
         if isinstance(display_themes, Mapping):
             valid_themes: dict[str, str] = {}
             for display_id, theme in display_themes.items():
+                if not isinstance(theme, str):
+                    continue
+                theme = restore_display_theme(theme)
                 canonical_id = display_aliases.get(display_id, display_id)
                 if (
                     canonical_id in self._displays
@@ -262,17 +289,66 @@ class DashboardProfileStore:
     def for_display(self, display_id: str) -> DashboardProfile:
         """Resolve an assigned profile or the built-in fallback."""
         profile_id = self._assignments.get(display_id, DEFAULT_PROFILE_ID)
-        return self._profiles.get(profile_id, self._profiles[DEFAULT_PROFILE_ID])
+        fallback = self._profiles[DEFAULT_PROFILE_ID]
+        profile = self._profiles.get(profile_id, fallback)
+        display = self._displays.get(display_id)
+        return profile if display is None or display.renderer_schema_version >= profile.minimum_renderer_version else fallback
 
-    async def async_upsert(self, payload: Mapping[str, Any]) -> DashboardProfile:
-        """Validate and atomically persist one complete profile."""
+    async def async_save_draft(self, payload: Mapping[str, Any]) -> DashboardProfile:
+        """Save a profile without changing what displays render."""
         profile = parse_dashboard_profile(payload)
         async with self._mutation_lock:
-            profiles = {**self._profiles, profile.profile_id: profile}
+            drafts = {**self._drafts, profile.profile_id: profile}
             await self._async_save_snapshot(
-                profiles, self._displays, self._assignments, self._display_themes
+                self._profiles, self._displays, self._assignments, self._display_themes, drafts=drafts,
             )
-            self._profiles = profiles
+            self._drafts = drafts
+        return profile
+
+    async def async_upsert(
+        self, payload: Mapping[str, Any], expected: Mapping[str, Any] | None = None,
+    ) -> DashboardProfile:
+        """Validate, compare the editor revision, and publish one complete profile."""
+        profile = parse_dashboard_profile(payload)
+        async with self._mutation_lock:
+            return await self._async_publish(profile, expected)
+
+    async def async_restore(self, profile_id: str) -> DashboardProfile:
+        """Republish the previous revision with the same compatibility guarantees."""
+        async with self._mutation_lock:
+            profile = self._previous.get(profile_id)
+            if profile is None:
+                raise ProfileValidationError("No previous revision is available")
+            return await self._async_publish(profile, clear_draft=False)
+
+    async def _async_publish(
+        self, profile: DashboardProfile, expected: Mapping[str, Any] | None = None,
+        *, clear_draft: bool = True,
+    ) -> DashboardProfile:
+        if profile.profile_id == DEFAULT_PROFILE_ID and profile.minimum_renderer_version > 1:
+            raise ProfileValidationError("Duplicate the default profile before enabling Layout Center")
+        current = self._profiles.get(profile.profile_id)
+        if expected is not None and (current is None or current.as_dict() != expected):
+            raise ProfileValidationError("The published profile changed. Reload it before publishing.")
+        if any(
+            assigned == profile.profile_id
+            and display_id in self._displays
+            and self._displays[display_id].renderer_schema_version < profile.minimum_renderer_version
+            for display_id, assigned in self._assignments.items()
+        ):
+            raise ProfileValidationError("Update the assigned displays or save a duplicate for testing first")
+        profiles = {**self._profiles, profile.profile_id: profile}
+        previous = dict(self._previous)
+        if current is not None and current != profile:
+            previous[profile.profile_id] = current
+        drafts = dict(self._drafts)
+        if clear_draft:
+            drafts.pop(profile.profile_id, None)
+        await self._async_save_snapshot(
+            profiles, self._displays, self._assignments, self._display_themes,
+            drafts=drafts, previous=previous,
+        )
+        self._profiles, self._drafts, self._previous = profiles, drafts, previous
         return profile
 
     async def async_delete(self, profile_id: str) -> None:
@@ -282,7 +358,7 @@ class DashboardProfileStore:
                 raise ProfileValidationError(
                     "the built-in default profile cannot be deleted"
                 )
-            if profile_id not in self._profiles:
+            if profile_id not in self._profiles and profile_id not in self._drafts:
                 raise ProfileValidationError(f"unknown profile {profile_id!r}")
             profiles = {
                 stored_id: profile
@@ -294,11 +370,14 @@ class DashboardProfileStore:
                 for display_id, assigned_profile_id in self._assignments.items()
                 if assigned_profile_id != profile_id
             }
+            drafts = {key: value for key, value in self._drafts.items() if key != profile_id}
+            previous = {key: value for key, value in self._previous.items() if key != profile_id}
             await self._async_save_snapshot(
-                profiles, self._displays, assignments, self._display_themes
+                profiles, self._displays, assignments, self._display_themes,
+                drafts=drafts, previous=previous,
             )
-            self._profiles = profiles
-            self._assignments = assignments
+            self._profiles, self._assignments = profiles, assignments
+            self._drafts, self._previous = drafts, previous
 
     async def async_register_display(
         self, payload: Mapping[str, Any]
@@ -443,6 +522,8 @@ class DashboardProfileStore:
                 raise ProfileValidationError(f"unknown display {display_id!r}")
             if profile_id not in self._profiles:
                 raise ProfileValidationError(f"unknown profile {profile_id!r}")
+            if self._displays[display_id].renderer_schema_version < self._profiles[profile_id].minimum_renderer_version:
+                raise ProfileValidationError("This profile requires a newer Butler display app")
             if theme is not None and theme not in THEMES:
                 raise ProfileValidationError("display theme is unsupported")
             if (
@@ -467,14 +548,22 @@ class DashboardProfileStore:
         displays: Mapping[str, DisplayRegistration],
         assignments: Mapping[str, str],
         display_themes: Mapping[str, str],
+        *,
+        drafts: Mapping[str, DashboardProfile] | None = None,
+        previous: Mapping[str, DashboardProfile] | None = None,
     ) -> None:
         """Persist one complete valid snapshot."""
+        saved_drafts = self._drafts if drafts is None else drafts
+        saved_previous = self._previous if previous is None else previous
+        saved_previous = {key: value for key, value in saved_previous.items() if key in profiles}
         await self._store.async_save(
             {
                 "profiles": [profiles[key].as_dict() for key in sorted(profiles)],
                 "displays": [displays[key].as_dict() for key in sorted(displays)],
                 "assignments": dict(sorted(assignments.items())),
                 "display_themes": dict(sorted(display_themes.items())),
+                **({"drafts": [saved_drafts[k].as_dict() for k in sorted(saved_drafts)]} if saved_drafts else {}),
+                **({"previous": [saved_previous[k].as_dict() for k in sorted(saved_previous)]} if saved_previous else {}),
             }
         )
 
@@ -545,7 +634,7 @@ def parse_display_registration(payload: Mapping[str, Any]) -> DisplayRegistratio
     renderer_schema_version = payload["renderer_schema_version"]
     if not isinstance(renderer_schema_version, int) or isinstance(
         renderer_schema_version, bool
-    ) or not 1 <= renderer_schema_version <= DASHBOARD_PROFILE_SCHEMA_VERSION:
+    ) or not 1 <= renderer_schema_version <= 2:
         raise ProfileValidationError("display renderer schema version is unsupported")
     edition = payload.get("edition", "free")
     if not isinstance(edition, str) or edition not in _DISPLAY_EDITION_PRIORITY:

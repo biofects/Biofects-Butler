@@ -35,6 +35,8 @@ SECTION_TYPES = frozenset(
         "security",
         "climate",
         "cameras",
+        "doorbell_visits",
+        "list_detail",
         "media",
         "events",
         "weather",
@@ -57,8 +59,8 @@ PANEL_HEIGHTS = frozenset({"standard", "full_height"})
 POPUP_STYLES = frozenset({"standard", "projector"})
 GRAPH_TYPES = frozenset({"auto", "line", "bars", "gauge", "none"})
 DISPLAY_MODES = frozenset({"row", "tile"})
-CARD_SHAPES = frozenset({"cut", "square", "rounded"})
-CALENDAR_INITIAL_VIEWS = frozenset({"dayGridMonth", "listWeek"})
+CARD_SHAPES = frozenset({"cut", "square", "rounded", "pill"})
+CALENDAR_INITIAL_VIEWS = frozenset({"dayGridMonth", "listWeek", "month"})
 WEATHER_FORECAST_TYPES = frozenset({"daily", "hourly", "twice_daily"})
 THEMES = frozenset({"santa_claus", "santa_claus__plain", "pickle_rick", "futurama_bender", "hal_9000", "butler_neon", "holographic_interface", "violet_hologram", "biofects_hud", "companion", "butler", "simpsons_homer", "simpsons_marge", "simpsons_bart", "simpsons_lisa", "simpsons_maggie"})
 THEMES = THEMES | frozenset(
@@ -69,6 +71,10 @@ THEMES = THEMES | frozenset(
 
 THEMES = THEMES | frozenset(f"futurama_bender__{background}" for background in ("planet_express", "new_new_york", "robot_bar"))
 THEMES = THEMES | frozenset(f"pickle_rick__{background}" for background in ("garage", "portal_world", "sewer_lab"))
+
+def restore_display_theme(value: str) -> str:
+    return value
+
 
 _SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _ENTITY_ID_PATTERN = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
@@ -118,6 +124,109 @@ class ProfileAction:
     icon_height: int | None = None
     role: str | None = None
     source_id: str | None = None
+    view_id: str | None = None
+
+
+LIST_FIELDS = ("attribute", "title", "subtitle", "detail", "api_path", "video_path")
+DOORBELL_LIST = {
+    "api_path": "/api/biofects_butler/doorbell_visits",
+    "attribute": "visits",
+    "title": "camera",
+    "subtitle": "start",
+    "detail": "caption",
+    "video_path": "/api/biofects_butler/doorbell_visits/{id}/video",
+}
+
+
+def _parse_list_detail(value: Any, path: str) -> tuple[tuple[str, str], ...]:
+    data = _mapping(value, path)
+    _keys(data, set(), set(LIST_FIELDS), path)
+    fields = []
+    for key, raw in data.items():
+        text = _text(raw, f"{path}.{key}", maximum=160)
+        if key.endswith("_path"):
+            candidate = text.replace("{id}", "id") if key == "video_path" else text
+            parts = candidate.split("/")
+            if (
+                not candidate.startswith("/api/")
+                or any(not part or part in {".", ".."} or not all(
+                    c.isascii() and (c.isalnum() or c in "_-.") for c in part
+                ) for part in parts[2:])
+                or (key == "video_path" and text.count("{id}") != 1)
+            ):
+                raise ProfileValidationError(f"{path}.{key} must be a local Home Assistant API path")
+        fields.append((key, text))
+    return tuple(fields)
+
+
+FORM_FIELD_TYPES = frozenset({"text", "multiline", "number", "toggle", "select", "date", "time", "datetime"})
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileFormField:
+    key: str
+    label: str
+    kind: str
+    required: bool = False
+    source: str | None = None
+    default: str | None = None
+    options: tuple[str, ...] = ()
+    minimum: float | None = None
+    maximum: float | None = None
+
+
+def _parse_form_fields(value: Any, path: str) -> tuple[ProfileFormField, ...]:
+    fields = []
+    for index, item in enumerate(_list(value, path, maximum=24)):
+        field_path = f"{path}[{index}]"
+        data = _mapping(item, field_path)
+        _keys(data, {"key", "label", "kind"}, {"required", "source", "default", "options", "minimum", "maximum"}, field_path)
+        required = data.get("required", False)
+        if not isinstance(required, bool):
+            raise ProfileValidationError(f"{field_path}.required must be a boolean")
+        options = tuple(
+            _text(option, f"{field_path}.options", maximum=80)
+            for option in _list(data.get("options", []), f"{field_path}.options", maximum=40)
+        )
+        limits = [data.get("minimum"), data.get("maximum")]
+        if any(limit is not None and (isinstance(limit, bool) or not isinstance(limit, (int, float)) or not -1e12 <= limit <= 1e12) for limit in limits):
+            raise ProfileValidationError(f"{field_path} bounds must be finite numbers")
+        if all(limit is not None for limit in limits) and limits[0] > limits[1]:
+            raise ProfileValidationError(f"{field_path} minimum cannot exceed maximum")
+        fields.append(ProfileFormField(
+            _slug(data["key"], f"{field_path}.key"),
+            _text(data["label"], f"{field_path}.label", maximum=80),
+            _choice(data["kind"], FORM_FIELD_TYPES, f"{field_path}.kind"),
+            required,
+            _entity_id(data["source"], f"{field_path}.source") if data.get("source") else None,
+            _text(data["default"], f"{field_path}.default", maximum=500) if data.get("default") else None,
+            options,
+            *limits,
+        ))
+    _require_unique((field.key for field in fields), f"{path} field keys")
+    return tuple(fields)
+
+
+RESPONSIVE_FIELDS = {"grid_column": (0, 6), "grid_row": (0, 40), "column_span": (1, 6), "row_span": (1, 8)}
+
+
+def _parse_responsive(value: Any, path: str) -> tuple[tuple[str, tuple[tuple[str, int], ...]], ...]:
+    layouts = _mapping(value, path)
+    _keys(layouts, set(), {"phone", "tablet"}, path)
+    result = []
+    for viewport, layout in layouts.items():
+        name = f"{path}.{viewport}"
+        geometry = _mapping(layout, name)
+        _keys(geometry, set(), set(RESPONSIVE_FIELDS), name)
+        fields = []
+        for key, raw in geometry.items():
+            low, high = RESPONSIVE_FIELDS[key]
+            if viewport == "phone" and key in {"grid_column", "column_span"}:
+                high = 1
+            fields.append((key, _integer_range(raw, low, high, f"{name}.{key}")))
+        if fields:
+            result.append((viewport, tuple(fields)))
+    return tuple(result)
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +256,11 @@ class ProfileSection:
     row_span: int = 1
     grid_column: int = 0
     grid_row: int = 0
+    list_detail: tuple[tuple[str, str], ...] = ()
+    form_fields: tuple[ProfileFormField, ...] = ()
+    form_success: str = "keep"
+    form_destination: str | None = None
+    responsive: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +277,7 @@ class ProfileScreen:
     grid_row_height: int = 240
     grid_gap: int = 10
     show_header: bool = True
+    views: tuple[ProfileScreen, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +291,17 @@ class DashboardProfile:
     screens: tuple[ProfileScreen, ...]
     theme: str = "butler_neon"
     greeting_weather_entity_id: str | None = None
+    layout_center: bool = False
+
+    @property
+    def minimum_renderer_version(self) -> int:
+        if self.layout_center or any(
+            page.views or any(section.form_fields or section.responsive or section.section_type == "list_detail"
+                              for section in page.sections)
+            for page in self.screens
+        ):
+            return 2
+        return 1
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible wire representation."""
@@ -186,6 +312,8 @@ class DashboardProfile:
             "default_screen_id": self.default_screen_id,
             "screens": [_screen_as_dict(screen) for screen in self.screens],
         }
+        if self.layout_center:
+            data["layout_center"] = True
         if self.greeting_weather_entity_id is not None:
             data["greeting_weather_entity_id"] = self.greeting_weather_entity_id
         return data
@@ -205,6 +333,8 @@ def _screen_as_dict(screen: ProfileScreen) -> dict[str, Any]:
         data["show_header"] = False
     if screen.command_layout != "theme_default":
         data["command_layout"] = screen.command_layout
+    if screen.views:
+        data["views"] = [_screen_as_dict(view) for view in screen.views]
     if screen.font_scale != 100:
         data["font_scale"] = screen.font_scale
     return data
@@ -216,7 +346,7 @@ def parse_dashboard_profile(payload: Mapping[str, Any]) -> DashboardProfile:
     _keys(
         data,
         {"schema_version", "profile_id", "name", "default_screen_id", "screens"},
-        {"theme", "greeting_weather_entity_id"},
+        {"theme", "greeting_weather_entity_id", "layout_center"},
         "profile",
     )
     if data["schema_version"] != DASHBOARD_PROFILE_SCHEMA_VERSION:
@@ -236,13 +366,22 @@ def parse_dashboard_profile(payload: Mapping[str, Any]) -> DashboardProfile:
     if default_screen_id not in screen_ids:
         raise ProfileValidationError("profile.default_screen_id references no screen")
 
-    for screen in screens:
-        for section in screen.sections:
-            for action in section.actions:
-                if action.action_type == "navigate" and action.target_id not in screen_ids:
-                    raise ProfileValidationError(
-                        f"navigate action references unknown screen {action.target_id!r}"
-                    )
+    for page in screens:
+        for view in (page, *page.views):
+            for section in view.sections:
+                if section.form_destination is not None and section.form_destination not in screen_ids:
+                    raise ProfileValidationError("Form destination references an unknown page")
+                for action in section.actions:
+                    if action.action_type != "navigate":
+                        continue
+                    if action.target_id not in screen_ids:
+                        raise ProfileValidationError(
+                            f"navigate action references unknown screen {action.target_id!r}"
+                        )
+                    if action.view_id is not None:
+                        target = next(page for page in screens if page.screen_id == action.target_id)
+                        if not any(view.screen_id == action.view_id for view in target.views):
+                            raise ProfileValidationError(f"navigate action references unknown view {action.view_id!r}")
 
     greeting_weather_entity_id = (
         _entity_id(data["greeting_weather_entity_id"], "profile.greeting_weather_entity_id")
@@ -254,14 +393,19 @@ def parse_dashboard_profile(payload: Mapping[str, Any]) -> DashboardProfile:
             "profile.greeting_weather_entity_id must identify a weather entity"
         )
 
+    theme = data.get("theme", "butler_neon")
+    if isinstance(theme, str):
+        theme = restore_display_theme(theme)
+
     return DashboardProfile(
         schema_version=DASHBOARD_PROFILE_SCHEMA_VERSION,
         profile_id=_slug(data["profile_id"], "profile.profile_id"),
         name=_text(data["name"], "profile.name", maximum=100),
         default_screen_id=default_screen_id,
         screens=screens,
-        theme=_choice(data.get("theme", "butler_neon"), THEMES, "profile.theme"),
+        theme=_choice(theme, THEMES, "profile.theme"),
         greeting_weather_entity_id=greeting_weather_entity_id,
+        layout_center=data.get("layout_center", False),
     )
 
 
@@ -288,7 +432,10 @@ def migrate_dashboard_profile(payload: Mapping[str, Any]) -> Mapping[str, Any]:
                 f"no migration exists for profile schema version {version}"
             )
         version += 1
-    return _ensure_primary_home(migrated)
+    layout_center = migrated.get("layout_center", False)
+    if not isinstance(layout_center, bool):
+        raise ProfileValidationError("profile.layout_center must be a boolean")
+    return migrated if layout_center else _ensure_primary_home(migrated)
 
 
 def _ensure_primary_home(payload: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -435,12 +582,21 @@ def _migrate_v0_section(value: Any, path: str) -> Mapping[str, Any]:
     return migrated
 
 
-def _parse_screen(value: Any, path: str) -> ProfileScreen:
+def _parse_screen(value: Any, path: str, *, allow_views: bool = True) -> ProfileScreen:
     data = _mapping(value, path)
     required = {"screen_id", "title", "composition", "sections"}
     # Accept legacy card-host settings so existing profiles migrate back to native pages.
     optional = {"ha_dashboard_path", "ha_view_path", "ha_card_scale", "font_scale", "command_layout", "grid_columns", "grid_row_height", "grid_gap", "show_header"}
+    if allow_views:
+        optional.add("views")
     _keys(data, required, optional, path)
+    views = tuple(
+        _parse_screen(view, f"{path}.views[{index}]", allow_views=False)
+        for index, view in enumerate(_list(data.get("views", []), f"{path}.views", maximum=8))
+    )
+    _require_unique((view.screen_id for view in views), f"{path} view IDs")
+    if any(view.screen_id == data["screen_id"] for view in views):
+        raise ProfileValidationError(f"{path} view ID duplicates its page ID")
     if not isinstance(data.get("show_header", True), bool):
         raise ProfileValidationError(f"{path}.show_header must be a boolean")
     composition = _choice(data["composition"], COMPOSITION_SLOTS, f"{path}.composition")
@@ -457,6 +613,7 @@ def _parse_screen(value: Any, path: str) -> ProfileScreen:
         composition=composition,
         sections=sections,
         show_header=data.get("show_header", True),
+        views=views,
         grid_columns=_integer_range(data.get("grid_columns", 4), 1, 12, f"{path}.grid_columns"),
         grid_row_height=_integer_range(data.get("grid_row_height", 240), 80, 400, f"{path}.grid_row_height"),
         grid_gap=_integer_range(data.get("grid_gap", 10), 0, 32, f"{path}.grid_gap"),
@@ -468,7 +625,7 @@ def _parse_screen(value: Any, path: str) -> ProfileScreen:
 def _parse_section(value: Any, composition: str, path: str) -> ProfileSection:
     data = _mapping(value, path)
     required = {"section_id", "type", "slot"}
-    optional = {"title", "secondary_title", "panel_height", "bindings", "actions", "initial_view", "forecast_type", "popup_style", "popup_width", "popup_max_width", "popup_max_height", "content_scale", "projection_color", "projection_origin", "projection_strength", "default_image", "column_span", "row_span", "grid_column", "grid_row"}
+    optional = {"title", "secondary_title", "panel_height", "bindings", "actions", "initial_view", "forecast_type", "popup_style", "popup_width", "popup_max_width", "popup_max_height", "content_scale", "projection_color", "projection_origin", "projection_strength", "default_image", "column_span", "row_span", "grid_column", "grid_row", "list_detail", "form_fields", "form_success", "form_destination", "responsive"}
     _keys(data, required, optional, path)
     slot = _slug(data["slot"], f"{path}.slot") if composition == "freeform_grid" else _choice(data["slot"], COMPOSITION_SLOTS[composition], f"{path}.slot")
     bindings_value = _list(data.get("bindings", []), f"{path}.bindings", maximum=100)
@@ -517,6 +674,14 @@ def _parse_section(value: Any, composition: str, path: str) -> ProfileSection:
         grid_row=_integer_range(data.get("grid_row", 0), 0, 40, f"{path}.grid_row"),
         column_span=_integer_range(data.get("column_span", 2), 1, 12, f"{path}.column_span"),
         row_span=_integer_range(data.get("row_span", 1), 1, 8, f"{path}.row_span"),
+        list_detail=_parse_list_detail(data.get("list_detail", {}), f"{path}.list_detail"),
+        form_fields=_parse_form_fields(data.get("form_fields", []), f"{path}.form_fields"),
+        form_success=_choice(data.get("form_success", "keep"), {"keep", "clear"}, f"{path}.form_success"),
+        form_destination=(
+            _slug(data["form_destination"], f"{path}.form_destination")
+            if data.get("form_destination") else None
+        ),
+        responsive=_parse_responsive(data.get("responsive", {}), f"{path}.responsive"),
     )
 
 
@@ -581,12 +746,15 @@ def _parse_binding(value: Any, path: str) -> ProfileBinding:
 def _parse_action(value: Any, path: str) -> ProfileAction:
     data = _mapping(value, path)
     required = {"gesture", "type"}
-    optional = {"target_id", "source_id", "domain", "service", "data", "name", "icon", "icon_height", "color", "active_color", "role", "active_states"}
+    optional = {"target_id", "source_id", "domain", "service", "data", "name", "icon", "icon_height", "color", "active_color", "role", "active_states", "view_id"}
     _keys(data, required, optional, path)
     gesture = _choice(data["gesture"], ACTION_GESTURES, f"{path}.gesture")
     action_type = _choice(data["type"], ACTION_TYPES, f"{path}.type")
     target_id = data.get("target_id")
-    source_id = data.get("source_id")
+    source_id = _entity_id(data["source_id"], f"{path}.source_id") if data.get("source_id") is not None else None
+    view_id = _slug(data["view_id"], f"{path}.view_id") if data.get("view_id") is not None else None
+    if view_id is not None and action_type != "navigate":
+        raise ProfileValidationError(f"{path}.view_id requires a navigate action")
     domain = data.get("domain")
     service = data.get("service")
     action_data = data.get("data")
@@ -625,8 +793,6 @@ def _parse_action(value: Any, path: str) -> ProfileAction:
         service = _service_part(service, f"{path}.service")
         if target_id is not None:
             target_id = _entity_id(target_id, f"{path}.target_id")
-        if source_id is not None:
-            source_id = _entity_id(source_id, f"{path}.source_id")
         if action_data is not None:
             action_data = _json_mapping(action_data, f"{path}.data")
 
@@ -642,6 +808,7 @@ def _parse_action(value: Any, path: str) -> ProfileAction:
         icon_height=icon_height,
         role=role,
         source_id=source_id,
+        view_id=view_id,
     )
 
 
@@ -695,6 +862,27 @@ def _section_as_dict(section: ProfileSection) -> dict[str, Any]:
             }
             for binding in section.bindings
         ]
+    if section.section_type == "doorbell_visits":
+        data["list_detail"] = dict(section.list_detail) or DOORBELL_LIST.copy()
+    elif section.section_type == "list_detail" and section.list_detail:
+        data["list_detail"] = dict(section.list_detail)
+    if section.form_fields:
+        data["form_fields"] = [
+            {"key": field.key, "label": field.label, "kind": field.kind,
+             **({"required": True} if field.required else {}),
+             **({"source": field.source} if field.source is not None else {}),
+             **({"default": field.default} if field.default is not None else {}),
+             **({"options": list(field.options)} if field.options else {}),
+             **({"minimum": field.minimum} if field.minimum is not None else {}),
+             **({"maximum": field.maximum} if field.maximum is not None else {})}
+            for field in section.form_fields
+        ]
+        if section.form_success != "keep":
+            data["form_success"] = section.form_success
+        if section.form_destination:
+            data["form_destination"] = section.form_destination
+    if section.responsive:
+        data["responsive"] = {viewport: dict(fields) for viewport, fields in section.responsive}
     if section.actions:
         data["actions"] = [_action_as_dict(action) for action in section.actions]
     if section.default_image is not None:
@@ -731,6 +919,7 @@ def _action_as_dict(action: ProfileAction) -> dict[str, Any]:
     for key, value in (
         ("target_id", action.target_id),
         ("source_id", action.source_id),
+        ("view_id", action.view_id),
         ("domain", action.domain),
         ("service", action.service),
         ("data", action.data),

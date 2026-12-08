@@ -97,6 +97,9 @@ def test_setup_registers_websocket_command(integration_module) -> None:
         "websocket_get_dashboard_profiles",
         "websocket_convert_lovelace_yaml",
         "websocket_save_dashboard_profile",
+        "websocket_get_profile_drafts",
+        "websocket_save_profile_draft",
+        "websocket_restore_profile",
         "websocket_delete_dashboard_profile",
         "websocket_register_display",
             "websocket_delete_display",
@@ -111,7 +114,7 @@ def test_setup_registers_websocket_command(integration_module) -> None:
             "webcomponent_name": "biofects-butler-panel",
             "sidebar_title": "Butler Dashboards",
             "sidebar_icon": "mdi:monitor-dashboard",
-            "module_url": "/biofects_butler_static/biofects-butler-panel.js?v=93",
+            "module_url": "/biofects_butler_static/biofects-butler-panel.js?v=99",
             "require_admin": True,
         }
     ]

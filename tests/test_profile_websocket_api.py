@@ -27,7 +27,7 @@ class FakeProfileStore:
         self.profile = profile
         self.display = display
 
-    async def async_upsert(self, payload):
+    async def async_upsert(self, payload, expected=None):
         return self.profile
 
     async def async_delete(self, profile_id):
@@ -104,6 +104,7 @@ def command_context(websocket_modules, *, include_display: bool = True):
     errors = []
     messages = []
     connection = SimpleNamespace(
+        user=SimpleNamespace(is_admin=True),
         subscriptions={},
         send_result=lambda message_id, data=None: results.append((message_id, data)),
         send_error=lambda *args: errors.append(args),
@@ -183,7 +184,7 @@ def test_validation_error_does_not_publish(websocket_modules) -> None:
         websocket_modules
     )
 
-    async def reject(payload):
+    async def reject(payload, expected=None):
         raise profiles.ProfileValidationError("invalid profile")
 
     store.async_upsert = reject

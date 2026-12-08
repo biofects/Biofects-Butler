@@ -1,4 +1,37 @@
 // Same placement rules as Android DashboardGrid: pinned panels reserve cells before automatic ones.
+function transferCanvasBinding(editor, from, to, bindingIndex, before = null, copy = false) {
+  const binding = from?.bindings?.[bindingIndex];
+  if (!binding || !to) return false;
+  const linked = (from.actions || []).filter((action) => action.source_id === binding.target_id || (!action.source_id && action.target_id === binding.target_id && ["more_info","toggle","activate"].includes(action.type)));
+  to.bindings ||= [];
+  if ((copy || from !== to) && (to.bindings.some((candidate) => candidate.target_id === binding.target_id) || to.bindings.length >= 100 || (to.actions || []).length + linked.length > 20)) {
+    editor._message = "The destination panel already has this card or is full.";
+    return false;
+  }
+  if (!copy) from.bindings.splice(bindingIndex, 1);
+  let index = before === null ? to.bindings.length : before;
+  if (from === to && before !== null && bindingIndex < before) index--;
+  to.bindings.splice(Math.max(0, index), 0, copy ? clone(binding) : binding);
+  if (from !== to) {
+    if (!copy) from.actions = (from.actions || []).filter((action) => !linked.includes(action));
+    to.actions = [...(to.actions || []), ...(copy ? clone(linked) : linked)];
+  }
+  editor._canvasCard = {sectionId: to.section_id, entityId: binding.target_id};
+  editor._activeSectionSlot = to.slot;
+  editor._message = "";
+  return true;
+}
+
+function responsiveGrid(screen, viewport, columns) {
+  if (viewport === "desktop" || !screen.sections.some((section) => section.responsive?.[viewport])) return screen;
+  const configured = Number(screen.grid_columns || 4);
+  return {...screen, grid_columns: columns, sections: screen.sections.map((section) => ({
+    ...section, grid_column: 0, grid_row: 0,
+    column_span: Math.ceil(Number(section.column_span || 2) * columns / configured),
+    ...section.responsive?.[viewport],
+  }))};
+}
+
 function dashboardGridPlacements(screen, columns = Number(screen.grid_columns || 4)) {
   const configured = Number(screen.grid_columns || 4);
   const responsive = columns !== configured;
@@ -57,7 +90,7 @@ const SLOT_LABELS = {
 
 const SECTION_TYPES = [
   "status_overview", "orbital_menu", "entity_controls", "security", "climate",
-  "cameras", "media", "events", "weather", "power", "quick_commands", "form", "calendar_form", "recipe_browser", "assistant", "heading", "text", "image",
+  "cameras", "doorbell_visits", "list_detail", "media", "events", "weather", "power", "quick_commands", "form", "calendar_form", "recipe_browser", "assistant", "heading", "text", "image",
 ];
 const ACTION_TYPES = ["more_info", "toggle", "activate", "navigate", "call_service"];
 const BINDING_ROLES = [
@@ -68,6 +101,12 @@ const BINDING_ROLES = [
 ];
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
+
+function editingLayout(editor, index) {
+  const page = editor._draft.screens[index];
+  if (page?.screen_id !== editor._activeScreenId) return page;
+  return page.views?.find((view) => view.screen_id === editor._activeViewId) || page;
+}
 const escapeHtml = (value) => String(value ?? "").replace(
   /[&<>'"]/g,
   (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[character],
@@ -86,6 +125,7 @@ class BiofectsButlerPanel extends HTMLElement {
     this._loading = false;
     this._saving = false;
     this._activeScreenId = null;
+    this._activeViewId = null;
     this._activeWorkspace = "dashboard";
     this._activeSectionSlot = null;
     this._editorDialog = null;
@@ -101,6 +141,8 @@ class BiofectsButlerPanel extends HTMLElement {
   set hass(value) {
     const firstConnection = !this._hass;
     this._hass = value;
+    const visitBoard = this.shadowRoot.querySelector("butler-doorbell-visits");
+    if (visitBoard && customElements.get("butler-doorbell-visits")) visitBoard.hass = value;
     if (firstConnection && this.isConnected) this._load();
     this._updateSelectors();
   }
@@ -127,9 +169,10 @@ class BiofectsButlerPanel extends HTMLElement {
     this._message = "Loading profiles...";
     this._render();
     try {
-      [this._snapshot, this._setupOptions] = await Promise.all([
+      [this._snapshot, this._setupOptions, this._draftLibrary] = await Promise.all([
         this._hass.callWS({ type: "biofects_butler/get_dashboard_profiles" }),
         this._hass.callWS({ type: "biofects_butler/get_setup_options" }),
+        this._hass.callWS({ type: "biofects_butler/get_profile_drafts" }).catch(() => ({})),
       ]);
       const profiles = this._snapshot.profiles || [];
       const selected = profiles.find((profile) => profile.profile_id === preferredId) || profiles[0];
@@ -184,7 +227,7 @@ class BiofectsButlerPanel extends HTMLElement {
             return `<button class="task-tab ${selected ? "selected" : ""}" data-action="select-workspace" data-workspace="${id}"><ha-icon icon="${icon}"></ha-icon>${title}</button>`;
           }).join("")}
         </nav>
-        ${this._draft ? `<div class="profile-context"><div class="profile-context-picker"><label>EDITING PROFILE</label><div class="profile-context-choices">${profileButtons}</div></div><span>${escapeHtml(this._draft.screens.length)} screens</span><button class="primary" data-action="save" ${this._saving ? "disabled" : ""}>${this._saving ? "Saving..." : "Save Profile"}</button></div>` : ""}
+        ${this._draft ? `<div class="profile-context"><div class="profile-context-picker"><label>EDITING PROFILE</label><div class="profile-context-choices">${profileButtons}</div></div><span>${escapeHtml(this._draft.screens.length)} screens</span><button class="primary" data-action="save" ${this._saving ? "disabled" : ""}>${this._saving ? "Publishing…" : "Publish"}</button><button data-action="save-draft" ${this._saving ? "disabled" : ""}>Save draft</button></div>` : ""}
         <section class="task-workspace">
           ${this._workspaceEditor({ profiles, displays, dashboards, profileButtons })}
         </section>
@@ -193,6 +236,13 @@ class BiofectsButlerPanel extends HTMLElement {
       <datalist id="mdi-icon-options">${this._mdiIcons.map((icon) => `<option value="${escapeHtml(icon)}"></option>`).join("")}</datalist>`;
     this.shadowRoot.querySelector(".canvas-options")?.addEventListener("toggle", (event) => { this._canvasOptionsOpen = event.target.open; });
     this.shadowRoot.querySelector(".visual-advanced")?.addEventListener("toggle", (event) => { this._panelAdvancedOpen = event.target.open; });
+    const visitBoard = this.shadowRoot.querySelector("butler-doorbell-visits");
+    if (visitBoard) {
+      import("./butler-doorbell-visits.js?v=1").then(() => {
+        const board = this.shadowRoot.querySelector("butler-doorbell-visits");
+        if (board) board.hass = this._hass;
+      });
+    }
     this._wireImport();
     this._wireQuickCommandPanels();
     this._clarifyPopupDetails();
@@ -220,7 +270,7 @@ class BiofectsButlerPanel extends HTMLElement {
     display.innerHTML = `DISPLAY AS<select data-binding-display-mode ${location}><option value="row" ${binding.display_mode !== "tile" ? "selected" : ""}>Information row</option><option value="tile" ${binding.display_mode === "tile" ? "selected" : ""}>Compact button</option></select>`;
     const appearance = document.createElement("details");
     appearance.className = "tile-appearance-settings";
-    appearance.innerHTML = `<summary>Tile size and shape</summary><div class="tile-appearance-fields"><label>WIDTH<select data-binding-card-width ${location}>${[1, 2, 3, 4].map((width) => `<option value="${width}" ${Number(binding.card_width || 2) === width ? "selected" : ""}>${width} columns</option>`).join("")}</select></label><label>HEIGHT<select data-binding-card-height ${location}>${[1, 2].map((height) => `<option value="${height}" ${Number(binding.card_height || 1) === height ? "selected" : ""}>${height} rows</option>`).join("")}</select></label><label>SHAPE<select data-binding-card-shape ${location}>${[["cut", "Angled"], ["square", "Square"], ["rounded", "Rounded"]].map(([shape, title]) => `<option value="${shape}" ${(binding.card_shape || "cut") === shape ? "selected" : ""}>${title}</option>`).join("")}</select></label></div>`;
+    appearance.innerHTML = `<summary>Tile size and shape</summary><div class="tile-appearance-fields"><label>WIDTH<select data-binding-card-width ${location}>${[1, 2, 3, 4].map((width) => `<option value="${width}" ${Number(binding.card_width || 2) === width ? "selected" : ""}>${width} columns</option>`).join("")}</select></label><label>HEIGHT<select data-binding-card-height ${location}>${[1, 2].map((height) => `<option value="${height}" ${Number(binding.card_height || 1) === height ? "selected" : ""}>${height} rows</option>`).join("")}</select></label><label>SHAPE<select data-binding-card-shape ${location}>${[["cut", "Angled"], ["square", "Square"], ["rounded", "Rounded"], ["pill", "Pill"]].map(([shape, title]) => `<option value="${shape}" ${(binding.card_shape || "cut") === shape ? "selected" : ""}>${title}</option>`).join("")}</select></label></div>`;
     nameInput.parentElement.after(group, display, appearance);
   }
 
@@ -298,7 +348,7 @@ class BiofectsButlerPanel extends HTMLElement {
     const weatherEntities = Object.values(this._hass?.states || {})
       .filter((state) => state.entity_id.startsWith("weather."))
       .sort((left, right) => (left.attributes.friendly_name || left.entity_id).localeCompare(right.attributes.friendly_name || right.entity_id));
-    return `<section class="settings-page"><div class="settings-heading"><div><p class="eyebrow">PROFILES</p><h2>Dashboard profiles</h2><p>Create and save a profile here, then open Customize to edit its screens and cards.</p></div><div class="button-row"><button data-action="new">New profile</button><button data-action="duplicate" ${profile ? "" : "disabled"}>Duplicate</button><button class="primary" data-action="save" ${profile && !this._saving ? "" : "disabled"}>${this._saving ? "Saving..." : "Save Profile"}</button></div></div><div class="profiles-layout"><div class="profile-list"><label>AVAILABLE PROFILES</label><div class="profile-choices">${profileButtons}</div></div>${profile ? `<div class="profile-settings"><div class="field"><label>PROFILE NAME</label><input data-profile-field="name" value="${escapeHtml(profile.name)}"></div><div class="field"><label>GREETING WEATHER</label><select data-greeting-weather><option value="">No weather summary</option>${weatherEntities.map((state) => `<option value="${escapeHtml(state.entity_id)}" ${state.entity_id === profile.greeting_weather_entity_id ? "selected" : ""}>${escapeHtml(state.attributes.friendly_name || state.entity_id)}</option>`).join("")}</select></div><div class="field"><label>START SCREEN</label><div class="fixed-value">Home</div></div><button class="danger profile-delete" data-action="delete-profile" ${profile.profile_id === "default" ? "disabled" : ""}><ha-icon icon="mdi:delete-outline"></ha-icon>Delete profile</button></div>` : "<div class='empty'>No profile selected.</div>"}</div></section>`;
+    return `<section class="settings-page"><div class="settings-heading"><div><p class="eyebrow">PROFILES</p><h2>Dashboard profiles</h2><p>Create and save a profile here, then open Customize to edit its screens and cards.</p></div><div class="button-row"><button data-action="new">New profile</button><button data-action="duplicate" ${profile ? "" : "disabled"}>Duplicate</button><button class="primary" data-action="save" ${profile && !this._saving ? "" : "disabled"}>${this._saving ? "Saving..." : "Save Profile"}</button></div></div><div class="profiles-layout"><div class="profile-list"><label>AVAILABLE PROFILES</label><div class="profile-choices">${profileButtons}</div></div>${profile ? `<div class="profile-settings"><div class="field"><label>PROFILE NAME</label><input data-profile-field="name" value="${escapeHtml(profile.name)}"></div><div class="field"><label>GREETING WEATHER</label><select data-greeting-weather><option value="">No weather summary</option>${weatherEntities.map((state) => `<option value="${escapeHtml(state.entity_id)}" ${state.entity_id === profile.greeting_weather_entity_id ? "selected" : ""}>${escapeHtml(state.attributes.friendly_name || state.entity_id)}</option>`).join("")}</select></div><div class="field"><label>START PAGE</label>${profile.layout_center ? `<select data-profile-field="default_screen_id">${profile.screens.map((page) => `<option value="${escapeHtml(page.screen_id)}" ${page.screen_id === profile.default_screen_id ? "selected" : ""}>${escapeHtml(page.title)}</option>`).join("")}</select>` : `<button data-action="enable-layout-center">Enable flexible pages</button>`}</div><button class="danger profile-delete" data-action="delete-profile" ${profile.profile_id === "default" ? "disabled" : ""}><ha-icon icon="mdi:delete-outline"></ha-icon>Delete profile</button></div>` : "<div class='empty'>No profile selected.</div>"}</div></section>`;
   }
 
   _advancedWorkspace(dashboards) {
@@ -307,12 +357,23 @@ class BiofectsButlerPanel extends HTMLElement {
 
   _profileEditor() {
     const profile = this._draft;
+    const draftOptions = (this._draftLibrary?.drafts || []).map((draft) =>
+      `<button data-action="open-draft" data-profile-id="${escapeHtml(draft.profile_id)}">${escapeHtml(draft.name)}</button>`
+    ).join("");
+    const restore = this._draftLibrary?.restorable_profile_ids?.includes(profile.profile_id)
+      ? '<button data-action="restore-profile">Restore previous publication</button>' : "";
     const activeScreen = profile.screens.find((screen) => screen.screen_id === this._activeScreenId) || profile.screens[0];
+    const pageIndex = profile.screens.indexOf(activeScreen);
+    const activeLayout = editingLayout(this, pageIndex);
+    const viewButtons = [activeScreen, ...(activeScreen.views || [])].map((view) =>
+      `<button data-action="select-page-view" data-view-id="${escapeHtml(view === activeScreen ? "" : view.screen_id)}" aria-pressed="${view === activeLayout}">${escapeHtml(view === activeScreen ? "Main view" : view.title)}</button>`
+    ).join("");
     return `
       ${this._displayEditorContext()}
+      ${draftOptions || restore ? `<div class="button-row" aria-label="Saved drafts"><span>Saved drafts</span>${draftOptions}${restore}</div>` : ""}
       <div class="screen-workspace"><aside class="screen-list"><div class="screen-list-heading"><label>2 · CHOOSE A SCREEN</label><button class="add-screen-tab" title="Add dashboard" data-action="add-screen">+</button></div>
         ${profile.screens.map((screen) => `<button class="screen-tab ${screen.screen_id === activeScreen.screen_id ? "selected" : ""}" data-action="select-screen" data-screen-id="${escapeHtml(screen.screen_id)}">${escapeHtml(screen.title)}</button>`).join("")}
-      </aside><div class="screens">${this._screenEditor(activeScreen, profile.screens.indexOf(activeScreen))}</div></div>
+      </aside><div class="screens"><div class="button-row" aria-label="Views">${viewButtons}<button data-action="add-page-view">Add view</button>${activeLayout !== activeScreen ? '<button data-action="remove-page-view">Remove view</button>' : ""}</div>${this._screenEditor(activeLayout, pageIndex, activeScreen)}</div></div>
       ${this._renderEditorDialog()}`;
   }
 
@@ -326,7 +387,7 @@ class BiofectsButlerPanel extends HTMLElement {
     }).join("") || `<small>No conversation backends reported.</small>`}</div>`;
   }
 
-  _screenEditor(screen, screenIndex) {
+  _screenEditor(screen, screenIndex, page = screen) {
     if (screen.screen_id === "home" && screen.composition === "radial_command_overview") this._ensureHomeSidebarBlueprint(screen);
     const missingSlots = COMPOSITIONS[screen.composition].filter((slot) => !screen.sections.some((section) => section.slot === slot));
     const activeSection = screen.sections.find((section) => section.slot === this._activeSectionSlot) || screen.sections[0];
@@ -336,17 +397,19 @@ class BiofectsButlerPanel extends HTMLElement {
       <article class="screen-card">
         <div class="editor-save-bar"><span>Editing <strong>${escapeHtml(screen.title)}</strong><small>Changes stay in this editor until you save.</small></span><button class="primary" data-action="save" ${this._saving ? "disabled" : ""}>${this._saving ? "Saving…" : "Save changes"}</button></div>
         <div class="screen-head canvas-toolbar">
-          <div class="field grow"><label>DASHBOARD NAME</label><input data-screen="${screenIndex}" data-field="title" value="${escapeHtml(screen.title)}"></div>
+          <div class="field grow"><label>${screen === page ? "PAGE NAME" : "VIEW NAME"}</label><input data-screen="${screenIndex}" data-field="title" value="${escapeHtml(screen.title)}"></div>
           <div class="field screen-font-scale"><label>TEXT SCALE %</label><input data-screen="${screenIndex}" data-field="font_scale" type="number" min="75" max="175" step="5" value="${Number(screen.font_scale || 100)}"></div>
-          ${screen.screen_id === "home" ? "" : `<button class="icon" title="Move screen up" data-action="move-screen" data-index="${screenIndex}" data-direction="-1">↑</button><button class="icon" title="Move screen down" data-action="move-screen" data-index="${screenIndex}" data-direction="1">↓</button>`}
-          <button class="danger" title="Delete dashboard" data-action="remove-screen" data-index="${screenIndex}" ${screen.screen_id === "home" ? "disabled" : ""}><ha-icon icon="mdi:delete-outline"></ha-icon>Delete Dashboard</button>
+          ${screen !== page || (!this._draft.layout_center && screen.screen_id === "home") ? "" : `<button class="icon" title="Move screen up" data-action="move-screen" data-index="${screenIndex}" data-direction="-1">↑</button><button class="icon" title="Move screen down" data-action="move-screen" data-index="${screenIndex}" data-direction="1">↓</button>`}
+          ${screen === page ? `<button class="danger" data-action="remove-screen" data-index="${screenIndex}" ${this._draft.screens.length === 1 || (!this._draft.layout_center && screen.screen_id === "home") ? "disabled" : ""}>Delete page</button>` : ""}
         </div>
-        <div class="home-mode-note"><ha-icon icon="${screen.screen_id === "home" ? "mdi:home-edit" : "mdi:tune-variant"}"></ha-icon><span><strong>${screen.screen_id === "home" ? (screen.composition === "radial_command_overview" ? "Command Center" : "Flexible Home Dashboard") : "Native Butler controls"}</strong><small>${screen.screen_id !== "home" ? "Entity controls expand into a detailed Butler control panel when tapped." : screen.composition === "radial_command_overview" ? "Keep the assistant-centered layout or choose a flexible grid. Your other screens stay available." : "Arrange Home panels as cards; Butler navigation stays in the bottom bar."}</small></span></div>
-        <details class="page-layout-options"><summary>Change page layout or text arrangement</summary>
-        ${screen.screen_id === "home" ? `<label class="layout-label">HOME LAYOUT</label><div class="layout-choices">${["radial_command_overview", "freeform_grid"].map((composition) => [composition, LAYOUTS[composition]]).map(([composition, layout]) => this._layoutChoice(composition, layout, screen.composition, screenIndex)).join("")}</div>` : `<label class="layout-label">DASHBOARD TEMPLATE</label><div class="layout-choices">${Object.entries(LAYOUTS).map(([composition, layout]) => this._layoutChoice(composition, layout, screen.composition, screenIndex)).join("")}</div>`}
+        <details class="page-layout-options"><summary>Change page layout</summary>
+        ${this._draft.layout_center && screen.composition === "freeform_grid"
+          ? "<p>Choose a starting arrangement from Grid options, then move and resize panels on the canvas.</p>"
+          : `<label class="layout-label">PAGE LAYOUT</label><div class="layout-choices">${Object.entries(LAYOUTS).map(([composition, layout]) => this._layoutChoice(composition, layout, screen.composition, screenIndex)).join("")}</div>`}
         ${screen.composition === "radial_command_overview" ? `<div class="field"><label>COMMAND CENTER ARRANGEMENT</label><select data-screen="${screenIndex}" data-field="command_layout">${Object.entries({console: "Console — compact assistant, wide home status", orbital: "Original — centered assistant with side menus", observatory: "Observatory — large projection, stacked instruments", wings: "Wings — status rail and information flank the assistant"}).map(([value, title]) => `<option value="${value}" ${(screen.command_layout && screen.command_layout !== "theme_default" ? screen.command_layout : "orbital") === value ? "selected" : ""}>${title}</option>`).join("")}</select><small>Home Assistant controls this arrangement for every display theme. Phone layouts stack to fit.</small></div>` : ""}
         </details>
         ${screen.composition !== "freeform_grid" ? this._simplePanelControls(screen, screenIndex, activeSection) : ""}
+        ${screen.sections.some((section) => section.type === "doorbell_visits") ? "<butler-doorbell-visits></butler-doorbell-visits>" : ""}
         ${this._layoutPreview(screen, screenIndex, activeSection)}
         <div class="panel-picker"><div class="panel-picker-heading"><strong>PANELS</strong><small>Select one to edit</small></div><div class="panel-picker-list">${screen.sections.map((section) => `<button class="panel-picker-item ${section === activeSection ? "selected" : ""}" data-action="select-panel" data-panel-slot="${escapeHtml(section.slot)}"><ha-icon icon="mdi:view-grid-outline"></ha-icon><span>${escapeHtml(section.title || this._slotLabel(section.slot, screen))}</span><small>${escapeHtml(label(section.type))}</small></button>`).join("")}</div></div>
         <details class="add-panel"><summary>Add panel</summary><div class="panel-toolbar">${screen.composition === "freeform_grid"
@@ -368,7 +431,7 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _adjustPanel(screenIndex, sectionIndex, change, value) {
-    const screen = this._draft.screens[screenIndex], section = screen?.sections[sectionIndex];
+    const screen = editingLayout(this, screenIndex), section = screen?.sections[sectionIndex];
     if (!section) return;
     if (screen.composition !== "freeform_grid") return;
     const columns = Number(screen.grid_columns || 4);
@@ -396,9 +459,9 @@ class BiofectsButlerPanel extends HTMLElement {
     const configured = Number(screen.grid_columns || 4);
     const viewport = this._gridViewport || "desktop";
     const columns = viewport === "phone" ? 1 : viewport === "tablet" ? Math.min(configured, 6) : configured;
-    const placements = dashboardGridPlacements(screen, columns);
+    const placements = dashboardGridPlacements(responsiveGrid(screen, viewport, columns), columns);
     const rows = Math.max(4, ...placements.map((p) => p.row + p.height + 1));
-    const editable = columns === configured;
+    const editable = viewport === "desktop";
     const rowPixels = Math.round(Number(screen.grid_row_height || 240) / 2);
     const numeric = (field, title, min, max, fallback) => `<label>${title}<input type="number" data-screen="${screenIndex}" data-field="${field}" min="${min}" max="${max}" value="${Number(screen[field] ?? fallback)}"></label>`;
     const cells = Array.from({length: rows * columns}, (_, index) => {
@@ -409,7 +472,7 @@ class BiofectsButlerPanel extends HTMLElement {
       const p = placements[index];
       return `<article class="canvas-panel ${section === activeSection ? "selected" : ""}" style="grid-column:${p.column + 1}/span ${p.width};grid-row:${p.row + 1}/span ${p.height}" data-action="select-panel" data-panel-slot="${escapeHtml(section.slot)}" data-drop-screen="${screenIndex}" data-drop-section="${index}" ${editable ? `draggable="true" data-panel-drag data-panel-id="${escapeHtml(section.section_id)}" data-panel-screen="${screenIndex}" data-drop-panel="${escapeHtml(section.section_id)}"` : ""}><header class="visual-panel-header"><span>${escapeHtml(section.title || label(section.type))}</span><small>${p.width} × ${p.height}</small><button data-action="duplicate-canvas-panel" data-screen="${screenIndex}" data-section="${index}" title="Duplicate panel">⧉</button></header><div class="visual-panel-cards">${this._designElementPreview(section)}${(section.bindings || []).map((binding, bindingIndex) => this._visualBinding(binding, section, screenIndex, index, bindingIndex)).join("") || `<button class="visual-add-card" data-action="open-entity-picker" data-screen="${screenIndex}" data-section="${index}">+ Add or drop entities</button>`}</div>${editable ? `<span class="canvas-resize" data-resize-screen="${screenIndex}" data-resize-index="${index}" aria-hidden="true" title="Drag to resize">↘</span>` : ""}</article>`;
     }).join("");
-    const canvas = `<section class="grid-designer"><div class="canvas-heading"><div><strong>ARRANGE YOUR PANELS</strong><p>Select a panel, then choose a position or use the arrow buttons. Dragging is optional.</p></div><div class="viewport-choices">${["desktop", "tablet", "phone"].map((value) => `<button data-action="grid-viewport" data-viewport="${value}" class="${value === viewport ? "selected" : ""}" aria-pressed="${value === viewport}">${label(value)}</button>`).join("")}</div></div><div class="visual-layout-tools"><button data-action="sections-flow" data-screen="${screenIndex}">Sections · automatic flow</button><details class="canvas-options" ${this._canvasOptionsOpen ? "open" : ""}><summary>Grid options & starting layouts</summary><div class="canvas-settings"><label><input type="checkbox" data-show-page-header data-screen="${screenIndex}" ${screen.show_header !== false ? "checked" : ""}> Show built-in page header</label>${numeric("grid_columns", "GRID COLUMNS", 1, 12, 4)}${numeric("grid_row_height", "ROW HEIGHT (dp)", 80, 400, 240)}${numeric("grid_gap", "PANEL GAP (dp)", 0, 32, 10)}<button data-action="auto-grid" data-screen="${screenIndex}">Auto arrange</button><button data-action="undo-grid" data-screen="${screenIndex}" ${this._gridHistory?.get(`${this._draft.profile_id}:${screen.screen_id}`)?.length ? "" : "disabled"}>Undo layout</button></div><div class="canvas-presets"><span>START WITH AN ARRANGEMENT</span>${[["whole_home", "Whole-home command", "House status, assistant, daily information and quick controls"], ["hero", "Feature + sidebar", "A large main panel beside stacked supporting panels"], ["mosaic", "Mosaic", "Mixed sizes for rooms, weather and media"], ["wall", "Monitor wall", "Equal panels for cameras and status"], ["briefing", "Daily briefing", "A wide lead panel above a row of smaller panels"]].map(([id, title, description]) => `<button title="${description}" data-action="grid-preset" data-screen="${screenIndex}" data-preset="${id}"><span class="preset-sketch preset-${id}"><i></i><i></i><i></i><i></i></span><strong>${title}</strong><small>${description}</small></button>`).join("")}</div><p class="canvas-hint">${editable ? "Positions are preferred starting cells. If panels collide, the later panel moves down to free space. Automatic panels fill remaining gaps." : "Responsive preview: panels reflow in reading order. Switch to Desktop to edit their positions."} Whole-home command groups panels by purpose; other feature layouts use the selected panel. Your entities and actions stay attached.</p></details></div><div class="canvas-scroll viewport-${viewport}"><div class="advanced-canvas" style="grid-template-columns:repeat(${columns},minmax(0,1fr));grid-template-rows:repeat(${rows},${rowPixels}px);gap:${Number(screen.grid_gap ?? 10) / 3}px">${cells}${panels}</div></div></section>`;
+    const canvas = `<section class="grid-designer"><div class="canvas-heading"><div><strong>ARRANGE YOUR PANELS</strong><p>Select a panel, then choose a position or use the arrow buttons. Dragging is optional.</p></div><div class="viewport-choices">${["desktop", "tablet", "phone"].map((value) => `<button data-action="grid-viewport" data-viewport="${value}" class="${value === viewport ? "selected" : ""}" aria-pressed="${value === viewport}">${label(value)}</button>`).join("")}</div></div><div class="visual-layout-tools"><button data-action="sections-flow" data-screen="${screenIndex}">Sections · automatic flow</button><details class="canvas-options" ${this._canvasOptionsOpen ? "open" : ""}><summary>Grid options & starting layouts</summary><div class="canvas-settings"><label><input type="checkbox" data-show-page-header data-screen="${screenIndex}" ${screen.show_header !== false ? "checked" : ""}> Show built-in page header</label>${numeric("grid_columns", "GRID COLUMNS", 1, 12, 4)}${numeric("grid_row_height", "ROW HEIGHT (dp)", 80, 400, 240)}${numeric("grid_gap", "PANEL GAP (dp)", 0, 32, 10)}<button data-action="auto-grid" data-screen="${screenIndex}">Auto arrange</button><button data-action="undo-grid" data-screen="${screenIndex}" ${this._gridHistory?.get(`${this._draft.profile_id}:${screen.screen_id}`)?.length ? "" : "disabled"}>Undo layout</button></div><div class="canvas-presets"><span>START WITH AN ARRANGEMENT</span>${[["whole_home", "Whole-home command", "House status, assistant, daily information and quick controls"], ["hero", "Feature + sidebar", "A large main panel beside stacked supporting panels"], ["mosaic", "Mosaic", "Mixed sizes for rooms, weather and media"], ["wall", "Monitor wall", "Equal panels for cameras and status"], ["briefing", "Daily briefing", "A wide lead panel above a row of smaller panels"]].map(([id, title, description]) => `<button title="${description}" data-action="grid-preset" data-screen="${screenIndex}" data-preset="${id}"><span class="preset-sketch preset-${id}"><i></i><i></i><i></i><i></i></span><strong>${title}</strong><small>${description}</small></button>`).join("")}</div><p class="canvas-hint">${editable ? "Positions are preferred starting cells. If panels collide, the later panel moves down to free space. Automatic panels fill remaining gaps." : "Edit phone or tablet overrides in Panel settings. Panels without overrides reflow automatically."} Whole-home command groups panels by purpose; other feature layouts use the selected panel. Your entities and actions stay attached.</p></details></div><div class="canvas-scroll viewport-${viewport}"><div class="advanced-canvas" style="grid-template-columns:repeat(${columns},minmax(0,1fr));grid-template-rows:repeat(${rows},${rowPixels}px);gap:${Number(screen.grid_gap ?? 10) / 3}px">${cells}${panels}</div></div></section>`;
     return `${this._simplePanelControls(screen, screenIndex, activeSection)}<div class="visual-workspace">${this._visualLibrary(screenIndex)}<div class="visual-stage">${canvas}</div>${this._visualInspector(screenIndex)}</div>`;
   }
 
@@ -418,11 +481,11 @@ class BiofectsButlerPanel extends HTMLElement {
     const action = (section.actions || []).find((action) => action.gesture === "tap" && (action.source_id || action.target_id) === binding.target_id);
     const selected = this._canvasCard?.sectionId === section.section_id && this._canvasCard?.entityId === binding.target_id;
     const location = `data-screen="${screenIndex}" data-section="${sectionIndex}" data-binding="${bindingIndex}"`;
-    return `<button class="visual-entity-card ${binding.display_mode === "tile" ? "is-tile" : "is-row"} ${selected ? "selected" : ""}" style="grid-column:span ${binding.display_mode === "tile" ? Number(binding.card_width || 2) : 4};min-height:${Number(binding.card_height || 1) * 52}px" draggable="true" data-binding-card ${location} data-action="select-canvas-card"><ha-icon icon="${escapeHtml(binding.icon || state?.attributes?.icon || this._defaultIcon(binding.target_id))}"></ha-icon><span><strong>${escapeHtml(binding.name || state?.attributes?.friendly_name || binding.target_id)}</strong><small>${escapeHtml(state?.state || "Unavailable")}${state?.attributes?.unit_of_measurement ? ` ${escapeHtml(state.attributes.unit_of_measurement)}` : ""}</small></span><em>${action?.type === "toggle" ? "Toggle" : action?.type === "activate" ? "Run" : action && action.type !== "more_info" ? "Custom" : "Controls"}</em></button>`;
+    return `<button class="visual-entity-card ${binding.display_mode === "tile" ? "is-tile" : "is-row"} ${selected ? "selected" : ""}" style="grid-column:span ${binding.display_mode === "tile" ? Number(binding.card_width || 2) : 4};min-height:${Number(binding.card_height || 1) * 52}px;border-radius:${({pill:"999px",rounded:"12px",square:"0"})[binding.card_shape] || "4px"}" draggable="true" data-binding-card ${location} data-action="select-canvas-card"><ha-icon icon="${escapeHtml(binding.icon || state?.attributes?.icon || this._defaultIcon(binding.target_id))}"></ha-icon><span><strong>${escapeHtml(binding.name || state?.attributes?.friendly_name || binding.target_id)}</strong><small>${escapeHtml(state?.state || "Unavailable")}${state?.attributes?.unit_of_measurement ? ` ${escapeHtml(state.attributes.unit_of_measurement)}` : ""}</small></span><em>${action?.type === "toggle" ? "Toggle" : action?.type === "activate" ? "Run" : action && action.type !== "more_info" ? "Custom" : "Controls"}</em></button>`;
   }
 
   _visualLibrary(screenIndex) {
-    return `<aside class="visual-library"><h2>Add to your design</h2><p>Drag a panel onto the grid. Drop entities into panels or onto empty space to make a new panel.</p><div class="visual-panel-library">${[["entity_controls","Entity section"],["heading","Heading"],["text","Text / greeting"],["image","Image / logo"],["assistant","Theme visual"],["weather","Weather"],["cameras","Cameras"],["media","Media"],["events","Agenda"]].map(([type,title]) => `<button draggable="true" data-library-panel="${type}" data-action="add-library-panel" data-screen="${screenIndex}" data-panel-type="${type}">+ ${title}</button>`).join("")}</div><label>Find an entity<input data-library-search data-library-screen="${screenIndex}" value="${escapeHtml(this._libraryQuery || "")}" placeholder="Name, entity ID or domain" autocomplete="off"></label><div class="visual-library-entities">${this._visualLibraryEntities(screenIndex)}</div></aside>`;
+    return `<aside class="visual-library"><h2>Add to your design</h2><p>Drag a panel onto the grid. Drop entities into panels or onto empty space to make a new panel.</p><div class="visual-panel-library">${[["entity_controls","Entity section"],["heading","Heading"],["text","Text / greeting"],["image","Image / logo"],["assistant","Theme visual"],["weather","Weather"],["cameras","Cameras"],["media","Media"],["events","Agenda"],["form","Form"],["list_detail","List and detail"],["quick_commands","Actions"]].map(([type,title]) => `<button draggable="true" data-library-panel="${type}" data-action="add-library-panel" data-screen="${screenIndex}" data-panel-type="${type}">+ ${title}</button>`).join("")}</div><label>Find an entity<input data-library-search data-library-screen="${screenIndex}" value="${escapeHtml(this._libraryQuery || "")}" placeholder="Name, entity ID or domain" autocomplete="off"></label><div class="visual-library-entities">${this._visualLibraryEntities(screenIndex)}</div></aside>`;
   }
 
   _visualLibraryEntities(screenIndex) {
@@ -445,16 +508,16 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _visualPanelInspector(screenIndex) {
-    const screen = this._draft.screens[screenIndex];
+    const screen = editingLayout(this, screenIndex);
     const index = screen.sections.findIndex((section) => section.slot === this._activeSectionSlot), section = screen.sections[index];
     if (!section) return '<aside class="visual-inspector"><h2>Page elements</h2><p>Add a heading, text, image, weather panel or controls from the library. Theme visuals are optional.</p></aside>';
     const location = `data-screen="${screenIndex}" data-section="${index}"`;
     const decorative = ["heading","text","image"].includes(section.type);
-    return `<aside class="visual-inspector"><h2>Panel settings</h2><label>Title / label<input data-design-title ${location} maxlength="80" value="${escapeHtml(section.title || "")}"></label><label>Element type<select data-section-type ${location}>${SECTION_TYPES.map((type) => `<option value="${type}" ${section.type === type ? "selected" : ""}>${label(type)}</option>`).join("")}</select></label>${["heading","text"].includes(section.type) ? `<label>Text size %<input type="number" min="60" max="140" data-screen="${screenIndex}" data-section="${index}" data-field="content_scale" value="${Number(section.content_scale || 100)}"></label><label>Text fallback<textarea data-design-text ${location} maxlength="80">${escapeHtml(section.secondary_title || "")}</textarea></label><p>Use an input_text helper or template sensor as the first entity for a live title, greeting or message. It overrides the fallback when available.</p>` : ""}${section.type === "image" ? `<label>Image fallback<input data-design-image ${location} value="${escapeHtml(section.default_image || "")}" placeholder="/local/my-logo.png"></label><p>Bind an image entity, or a helper containing an image URL. The entity picture takes precedence; the fallback is used if unavailable.</p>` : ""}<button data-action="open-entity-picker" ${location}>${decorative ? "Choose Home Assistant source" : "Add entities"}</button><p>${decorative ? "The first entity supplies the content. Select its card to choose a state attribute in More card options." : "Select a card on the canvas to change its appearance or tap behavior."} Theme artwork, labels and weather can be replaced with separate movable elements.</p><button class="danger" data-action="remove-section" data-screen="${screenIndex}" data-index="${index}">Remove element</button></aside>`;
+    return `<aside class="visual-inspector"><h2>Panel settings</h2><label>Title / label<input data-design-title ${location} maxlength="80" value="${escapeHtml(section.title || "")}"></label><label>Element type<select data-section-type ${location}>${SECTION_TYPES.map((type) => `<option value="${type}" ${section.type === type ? "selected" : ""}>${label(type)}</option>`).join("")}</select></label>${this._panelTransfer(screenIndex, index)}${this._responsiveSettings(section, screen, screenIndex, index)}${this._listDetailSettings(section, screenIndex, index)}${["heading","text"].includes(section.type) ? `<label>Text size %<input type="number" min="60" max="140" data-screen="${screenIndex}" data-section="${index}" data-field="content_scale" value="${Number(section.content_scale || 100)}"></label><label>Text fallback<textarea data-design-text ${location} maxlength="80">${escapeHtml(section.secondary_title || "")}</textarea></label><p>Use an input_text helper or template sensor as the first entity for a live title, greeting or message. It overrides the fallback when available.</p>` : ""}${section.type === "image" ? `<label>Image fallback<input data-design-image ${location} value="${escapeHtml(section.default_image || "")}" placeholder="/local/my-logo.png"></label><p>Bind an image entity, or a helper containing an image URL. The entity picture takes precedence; the fallback is used if unavailable.</p>` : ""}<button data-action="open-entity-picker" ${location}>${decorative ? "Choose Home Assistant source" : "Add entities"}</button><p>${decorative ? "The first entity supplies the content. Select its card to choose a state attribute in More card options." : "Select a card on the canvas to change its appearance or tap behavior."} Theme artwork, labels and weather can be replaced with separate movable elements.</p><button class="danger" data-action="remove-section" data-screen="${screenIndex}" data-index="${index}">Remove element</button></aside>`;
   }
 
   _visualInspector(screenIndex) {
-    const screen = this._draft.screens[screenIndex];
+    const screen = editingLayout(this, screenIndex);
     const sectionIndex = screen.sections.findIndex((section) => section.section_id === this._canvasCard?.sectionId);
     const section = screen.sections[sectionIndex];
     const bindingIndex = section?.bindings.findIndex((binding) => binding.target_id === this._canvasCard?.entityId) ?? -1;
@@ -464,11 +527,11 @@ class BiofectsButlerPanel extends HTMLElement {
     const action = (section.actions || []).find((action) => action.gesture === "tap" && (action.source_id || action.target_id) === binding.target_id);
     const type = action?.type || "more_info";
     const custom = !["more_info","toggle","activate"].includes(type);
-    return `<aside class="visual-inspector"><h2>Card settings</h2><small>${escapeHtml(binding.target_id)}</small><label>Name<input data-binding-name ${location} maxlength="100" value="${escapeHtml(binding.name || "")}" placeholder="Entity name"></label><label>Appearance<select data-binding-display-mode ${location}><option value="row" ${binding.display_mode !== "tile" ? "selected" : ""}>Information row</option><option value="tile" ${binding.display_mode === "tile" ? "selected" : ""}>Tile / button</option></select></label><label>On tap<select data-binding-tap-mode ${location}>${custom ? '<option value="custom" selected disabled>Custom action (advanced)</option>' : ""}<option value="more_info" ${type === "more_info" ? "selected" : ""}>Open controls</option><option value="toggle" ${type === "toggle" ? "selected" : ""}>Toggle entity</option><option value="activate" ${type === "activate" ? "selected" : ""} ${/^(scene|script|automation)\./.test(binding.target_id) ? "" : "disabled"}>Run scene / script / automation</option></select></label><p>Changing a card here edits the design. It does not operate the entity.</p><label>Tile width<select data-binding-card-width ${location}>${[1,2,3,4].map((n) => `<option value="${n}" ${Number(binding.card_width || 2) === n ? "selected" : ""}>${n} columns</option>`).join("")}</select></label><label>Tile height<select data-binding-card-height ${location}>${[1,2].map((n) => `<option value="${n}" ${Number(binding.card_height || 1) === n ? "selected" : ""}>${n} rows</option>`).join("")}</select></label><div class="card-order-buttons"><button data-action="reorder-canvas-card" ${location} data-direction="-1" ${bindingIndex === 0 ? "disabled" : ""}>Move card up</button><button data-action="reorder-canvas-card" ${location} data-direction="1" ${bindingIndex === section.bindings.length - 1 ? "disabled" : ""}>Move card down</button></div><label>Move to panel<select data-move-canvas-card ${location}>${screen.sections.map((candidate,i) => `<option value="${i}" ${i === sectionIndex ? "selected" : ""}>${escapeHtml(candidate.title || label(candidate.type))}</option>`).join("")}</select></label><button data-action="edit-binding" ${location}>More card options</button><button class="danger" data-action="remove-binding" ${location}>Remove card</button></aside>`;
+    return `<aside class="visual-inspector"><h2>Card settings</h2><small>${escapeHtml(binding.target_id)}</small><label>Name<input data-binding-name ${location} maxlength="100" value="${escapeHtml(binding.name || "")}" placeholder="Entity name"></label><label>Appearance<select data-binding-display-mode ${location}><option value="row" ${binding.display_mode !== "tile" ? "selected" : ""}>Information row</option><option value="tile" ${binding.display_mode === "tile" ? "selected" : ""}>Tile / button</option></select></label><label>On tap<select data-binding-tap-mode ${location}>${custom ? '<option value="custom" selected disabled>Custom action (advanced)</option>' : ""}<option value="more_info" ${type === "more_info" ? "selected" : ""}>Open controls</option><option value="toggle" ${type === "toggle" ? "selected" : ""}>Toggle entity</option><option value="activate" ${type === "activate" ? "selected" : ""} ${/^(scene|script|automation)\./.test(binding.target_id) ? "" : "disabled"}>Run scene / script / automation</option></select></label><p>Changing a card here edits the design. It does not operate the entity.</p><label>Tile width<select data-binding-card-width ${location}>${[1,2,3,4].map((n) => `<option value="${n}" ${Number(binding.card_width || 2) === n ? "selected" : ""}>${n} columns</option>`).join("")}</select></label><label>Tile height<select data-binding-card-height ${location}>${[1,2].map((n) => `<option value="${n}" ${Number(binding.card_height || 1) === n ? "selected" : ""}>${n} rows</option>`).join("")}</select></label><div class="card-order-buttons"><button data-action="reorder-canvas-card" ${location} data-direction="-1" ${bindingIndex === 0 ? "disabled" : ""}>Move card up</button><button data-action="reorder-canvas-card" ${location} data-direction="1" ${bindingIndex === section.bindings.length - 1 ? "disabled" : ""}>Move card down</button></div><label>Move to panel<select data-move-canvas-card ${location}>${screen.sections.map((candidate,i) => `<option value="${i}" ${i === sectionIndex ? "selected" : ""}>${escapeHtml(candidate.title || label(candidate.type))}</option>`).join("")}</select></label>${this._cardTransfer(screenIndex, sectionIndex, bindingIndex)}<button data-action="edit-binding" ${location}>More card options</button><button class="danger" data-action="remove-binding" ${location}>Remove card</button></aside>`;
   }
 
   _addCanvasEntity(screenIndex, sectionIndex, entityId, cell = null) {
-    const screen = this._draft.screens[screenIndex];
+    const screen = editingLayout(this, screenIndex);
     if (!screen || !this._hass?.states?.[entityId]) return;
     let section = screen.sections[sectionIndex];
     if (!section) {
@@ -489,21 +552,24 @@ class BiofectsButlerPanel extends HTMLElement {
     this._message = "";
   }
 
+  _cardTransfer(screenIndex, sectionIndex, bindingIndex) {
+    const active = editingLayout(this, screenIndex);
+    const options = this._draft.screens.flatMap((page, pageIndex) => [page, ...(page.views || [])].flatMap(
+      (view) => view === active || view.composition !== "freeform_grid" ? [] :
+        view.sections.map((panel, panelIndex) => `<option value="${pageIndex}:${escapeHtml(view.screen_id)}:${panelIndex}">${escapeHtml([page.title, view === page ? "" : view.title, panel.title || label(panel.type)].filter(Boolean).join(" / "))}</option>`)
+    )).join("");
+    if (!options) return "";
+    const location = `data-screen="${screenIndex}" data-section="${sectionIndex}" data-binding="${bindingIndex}"`;
+    return `<details data-card-transfer><summary>Move or copy to another page or view</summary>
+      <label>Destination panel<select>${options}</select></label>
+      <button data-action="copy-card-to-view" ${location}>Copy card</button><button data-action="move-card-to-view" ${location}>Move card</button>
+    </details>`;
+  }
+
   _moveCanvasBinding(source, destinationScreen, destinationSection, before = null) {
-    const from = this._draft.screens[source.screen]?.sections[source.section];
-    const to = this._draft.screens[destinationScreen]?.sections[destinationSection];
-    const binding = from?.bindings?.[source.binding];
-    if (!binding || !to) return false;
-    const linked = (from.actions || []).filter((action) => action.source_id === binding.target_id || (!action.source_id && action.target_id === binding.target_id && ["more_info","toggle","activate"].includes(action.type)));
-    if (from !== to && (to.bindings.some((candidate) => candidate.target_id === binding.target_id) || to.bindings.length >= 100 || (to.actions || []).length + linked.length > 20)) {
-      this._message = "Move could not fit without duplicating a card or losing actions. Choose another panel.";return false;
-    }
-    from.bindings.splice(source.binding,1);
-    let index = before === null ? to.bindings.length : before;
-    if (from === to && before !== null && source.binding < before) index--;
-    to.bindings.splice(Math.max(0,index),0,binding);
-    if (from !== to) { from.actions = (from.actions || []).filter((action) => !linked.includes(action)); to.actions = [...(to.actions || []),...linked]; }
-    this._canvasCard = {sectionId:to.section_id,entityId:binding.target_id};this._activeSectionSlot = to.slot;this._message = "";return true;
+    const from = editingLayout(this, source.screen)?.sections[source.section];
+    const to = editingLayout(this, destinationScreen)?.sections[destinationSection];
+    return transferCanvasBinding(this, from, to, source.binding, before);
   }
 
   _rememberGridLayout(screen) {
@@ -533,7 +599,7 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _applyGridPreset(screenIndex, preset) {
-    const screen = this._draft.screens[screenIndex];
+    const screen = editingLayout(this, screenIndex);
     if (!screen || screen.composition !== "freeform_grid") return;
     this._rememberGridLayout(screen);
     screen.grid_columns = 12;
@@ -638,6 +704,7 @@ class BiofectsButlerPanel extends HTMLElement {
     if (cards) return `<span class="preview-content-list">${cards}</span>${bindings.length > 5 ? `<small>+${bindings.length - 5} more cards · scroll on device</small>` : ""}`;
     const actions = (section.actions || []).filter((action) => action.type !== "navigate");
     if (actions.length) return `<span class="preview-content-list">${actions.slice(0, 4).map((action) => `<span class="preview-command"><ha-icon icon="${escapeHtml(action.icon || "mdi:play-circle-outline")}"></ha-icon>${escapeHtml(action.name || action.service || action.target_id || "Action")}</span>`).join("")}</span>`;
+    if (section.type === "doorbell_visits") return "<small>Doorbell recordings and captions</small>";
     if (section.type === "events") return `<small>Upcoming calendar events</small>`;
     if (section.type === "media") return `<small>Media player information</small>`;
     return `<small>Add cards to this panel</small>`;
@@ -712,15 +779,90 @@ class BiofectsButlerPanel extends HTMLElement {
     const defaultHeading = this._slotLabel(section.slot, screen);
     const headingEditor = `<label><span>${escapeHtml(defaultHeading)}</span><input data-section-heading data-screen="${screenIndex}" data-section="${sectionIndex}" value="${escapeHtml(section.title || "")}" placeholder="${escapeHtml(defaultHeading)}" maxlength="80" aria-label="${escapeHtml(defaultHeading)} heading"></label><label><span>PANEL TYPE</span><select data-section-type data-screen="${screenIndex}" data-section="${sectionIndex}">${SECTION_TYPES.map((type) => `<option value="${type}" ${section.type === type ? "selected" : ""}>${label(type)}</option>`).join("")}</select></label>`;
     const calendarViewEditor = section.type === "events"
-      ? `<label><span>INITIAL VIEW</span><select data-screen="${screenIndex}" data-section="${sectionIndex}" data-field="initial_view"><option value="dayGridMonth" ${(section.initial_view || "dayGridMonth") === "dayGridMonth" ? "selected" : ""}>Month + Day Agenda</option><option value="listWeek" ${section.initial_view === "listWeek" ? "selected" : ""}>Week List</option></select></label>`
+      ? `<label><span>INITIAL VIEW</span><select data-screen="${screenIndex}" data-section="${sectionIndex}" data-field="initial_view"><option value="month" ${section.initial_view === "month" ? "selected" : ""}>Month + Day Agenda</option><option value="dayGridMonth" ${(section.initial_view || "dayGridMonth") === "dayGridMonth" ? "selected" : ""}>Upcoming events</option><option value="listWeek" ${section.initial_view === "listWeek" ? "selected" : ""}>Week List</option></select></label>`
       : "";
     return `
       <div class="section-block slot-${section.slot} ${section.panel_height === "full_height" ? "panel-full-height" : ""}" data-drop-screen="${screenIndex}" data-drop-section="${sectionIndex}">
         <div class="slot-heading">${headingEditor}${this._panelControls(screenIndex, sectionIndex, section, screen.sections.length)}<button class="region-add" title="Add card" data-action="open-entity-picker" data-screen="${screenIndex}" data-section="${sectionIndex}" ${entityDomain ? `data-entity-domain="${entityDomain}"` : ""}>+</button></div>
         ${calendarViewEditor}
+        ${this._listDetailSettings(section, screenIndex, sectionIndex)}
         ${this._popupSettings(section, screenIndex, sectionIndex)}
         <div class="entity-canvas">${cards || `<button class="drop-empty" data-action="open-entity-picker" data-screen="${screenIndex}" data-section="${sectionIndex}" ${entityDomain ? `data-entity-domain="${entityDomain}"` : ""}><ha-icon icon="mdi:plus-circle-outline"></ha-icon><span>Add card</span></button>`}</div>
       </div>`;
+  }
+
+  _panelTransfer(screenIndex, sectionIndex) {
+    const current = editingLayout(this, screenIndex);
+    const destinations = this._draft.screens.flatMap((page, index) =>
+      [page, ...(page.views || [])].filter((view) => view !== current && view.composition === "freeform_grid" && view.sections.length < 20)
+        .map((view) => ({index, view, title: view === page ? page.title : `${page.title} / ${view.title}`}))
+    );
+    if (!destinations.length) return "";
+    const options = destinations.map(({index, view, title}) =>
+      `<option value="${index}:${escapeHtml(view.screen_id)}">${escapeHtml(title)}</option>`
+    ).join("");
+    return `<details data-panel-transfer><summary>Move or copy to another page or view</summary>
+      <label>Destination<select>${options}</select></label>
+      <button data-action="copy-panel-to-view" data-screen="${screenIndex}" data-section="${sectionIndex}">Copy panel</button>
+      <button data-action="move-panel-to-view" data-screen="${screenIndex}" data-section="${sectionIndex}">Move panel</button>
+    </details>`;
+  }
+
+  _transferPanel(from, sectionIndex, destination, move) {
+    const section = from?.sections[sectionIndex];
+    if (!section || !destination || destination === from || destination.composition !== "freeform_grid" || destination.sections.length >= 20) return;
+    const copy = move ? section : clone(section);
+    let index = 1;
+    while (destination.sections.some((item) => item.slot === `panel_${index}`)) index++;
+    copy.slot = `panel_${index}`;
+    if (!move || destination.sections.some((item) => item.section_id === copy.section_id)) copy.section_id = `panel_${crypto.randomUUID().replaceAll("-", "")}`;
+    delete copy.grid_column;
+    delete copy.grid_row;
+    if (copy.responsive) {
+      for (const layout of Object.values(copy.responsive)) {
+        delete layout.grid_column;
+        delete layout.grid_row;
+      }
+    }
+    if (move) from.sections.splice(sectionIndex, 1);
+    destination.sections.push(copy);
+    this._message = move ? "Panel moved in the draft." : "Panel copied to the destination.";
+    this._activeSectionSlot = move ? null : section.slot;
+    this._canvasCard = null;
+  }
+
+  _responsiveSettings(section, screen, screenIndex, sectionIndex) {
+    const viewport = this._gridViewport;
+    if (screen.composition !== "freeform_grid" || !["phone", "tablet"].includes(viewport)) return "";
+    const dimensions = [["grid_row", "Row", 0, 40], ["row_span", "Rows tall", 1, 8]];
+    if (viewport === "tablet") dimensions.push(["grid_column", "Column", 0, 6], ["column_span", "Columns wide", 1, 6]);
+    return `<strong>${label(viewport)} layout</strong>${dimensions.map(([field, title, min, max]) =>
+      `<label>${title}<input type="number" min="${min}" max="${max}" data-responsive-field="${field}" data-viewport="${viewport}" data-screen="${screenIndex}" data-section="${sectionIndex}" value="${section.responsive?.[viewport]?.[field] ?? ""}" placeholder="Automatic"></label>`
+    ).join("")}`;
+  }
+
+  _listDetailSettings(section, screenIndex, sectionIndex) {
+    if (section.type !== "list_detail") return "";
+    const location = `data-screen="${screenIndex}" data-section="${sectionIndex}"`;
+    const fields = {
+      attribute: "List attribute or API response key", title: "Title field",
+      subtitle: "Subtitle field", detail: "Detail field",
+      api_path: "Home Assistant API path", video_path: "Video API path with {id}",
+    };
+    const inputs = Object.entries(fields).map(([field, name]) =>
+      `<label><span>${name}</span><input data-list-field="${field}" ${location} maxlength="160" value="${escapeHtml(section.list_detail?.[field] || "")}"></label>`
+    ).join("");
+    const actions = (section.actions || []).map((action, index) => {
+      const actionLocation = `${location} data-action-index="${index}"`;
+      return `<div class="quick-command-row">
+        <label>Button name<input ${actionLocation} data-action-field="name" value="${escapeHtml(action.name || "")}"></label>
+        <label>Service or script<input ${actionLocation} data-action-service-call value="${escapeHtml([action.domain, action.service].filter(Boolean).join("."))}"></label>
+        <label>Target entity<input ${actionLocation} data-action-field="target_id" value="${escapeHtml(action.target_id || "")}"></label>
+        <label>Service data (JSON)<input ${actionLocation} data-action-json value="${escapeHtml(action.data ? JSON.stringify(action.data) : "")}" placeholder='{"id":"{{ id }}"}'></label>
+        <button data-action="remove-section-action" ${location} data-index="${index}">Remove action</button>
+      </div>`;
+    }).join("");
+    return `${inputs}<p>Bind a source entity or enter a Home Assistant API path. Use {{ field }} in service data to pass a value from the selected item.</p>${actions}<button data-action="add-section-action" ${location}>Add detail action</button>`;
   }
 
   _weatherEditor(section, screen, screenIndex, sectionIndex) {
@@ -786,12 +928,29 @@ class BiofectsButlerPanel extends HTMLElement {
       .sort((left, right) => (left.attributes?.friendly_name || left.entity_id).localeCompare(right.attributes?.friendly_name || right.entity_id));
     const scripts = runnable.filter((entity) => entity.entity_id.startsWith("script."));
     const automations = runnable.filter((entity) => entity.entity_id.startsWith("automation."));
-    const runnableOptions = (entities) => entities.map((entity) => `<option value="${escapeHtml(entity.entity_id)}" ${entity.entity_id === action?.target_id ? "selected" : ""}>${escapeHtml(entity.attributes?.friendly_name || entity.entity_id)}</option>`).join("");
+    const draftFields = (section.form_fields || []).map((field, index) => {
+      const fieldLocation = `${location} data-form-field-index="${index}"`;
+      const text = (key, label, value = field[key] || "") => `<label><span>${label}</span><input ${fieldLocation} data-form-field="${key}" value="${escapeHtml(value)}"></label>`;
+      return `<div class="quick-command-row">
+        ${text("label", "Label")}${text("key", "Field key")}
+        <label><span>Type</span><select ${fieldLocation} data-form-field="kind">${["text","multiline","number","toggle","select","date","time","datetime"].map((kind) => `<option ${field.kind === kind ? "selected" : ""}>${kind}</option>`).join("")}</select></label>
+        ${text("source", "Optional helper entity")}${text("default", "Default value")}
+        ${field.kind === "select" ? text("options", "Choices separated by commas", (field.options || []).join(", ")) : ""}
+        ${field.kind === "number" ? `<label>Minimum<input type="number" step="any" ${fieldLocation} data-form-field="minimum" value="${field.minimum ?? ""}"></label><label>Maximum<input type="number" step="any" ${fieldLocation} data-form-field="maximum" value="${field.maximum ?? ""}"></label>` : ""}
+        <label><input type="checkbox" ${fieldLocation} data-form-field="required" ${field.required ? "checked" : ""}> Required</label>
+        <button data-action="remove-input-field" ${location} data-index="${index}">Remove field</button>
+      </div>`;
+    }).join("");
+    const runnableOptions = (entities) => entities.map((entity) => `<option value="${escapeHtml(entity.entity_id)}" ${entity.entity_id === (action?.target_id || `${action?.domain}.${action?.service}`) ? "selected" : ""}>${escapeHtml(entity.attributes?.friendly_name || entity.entity_id)}</option>`).join("");
     return `<div class="section-block slot-${section.slot}">
       <div class="slot-heading"><label><span>FORM TITLE</span><input data-section-heading ${location} value="${escapeHtml(section.title || "Form")}" placeholder="Form"></label><label><span>PANEL TYPE</span><select data-section-type ${location}>${SECTION_TYPES.map((type) => `<option value="${type}" ${section.type === type ? "selected" : ""}>${label(type)}</option>`).join("")}</select></label>${this._panelControls(screenIndex, sectionIndex, section, screen.sections.length)}<button class="region-add" title="Add field" data-action="open-entity-picker" ${location}>+</button></div>
+      <div class="form-builder-action"><strong>Fields sent on submit</strong>${draftFields}
+        <button data-action="add-input-field" ${location}>Add form field</button>
+        ${draftFields ? `<label>After successful submission<select data-field="form_success" ${location}><option value="keep">Keep values</option><option value="clear" ${section.form_success === "clear" ? "selected" : ""}>Reset to defaults</option></select></label><label>Open page after success<select data-field="form_destination" ${location}><option value="">Stay here</option>${this._draft.screens.map((page) => `<option value="${escapeHtml(page.screen_id)}" ${section.form_destination === page.screen_id ? "selected" : ""}>${escapeHtml(page.title)}</option>`).join("")}</select></label>` : ""}
+      </div>
       <div class="form-builder-help"><strong>1. Choose helper fields</strong><span>Add helpers such as input_text, input_select, input_boolean, or input_number. Save text, number, and date fields; selectors and switches update immediately.</span><a href="/config/helpers">Create or manage helpers in Home Assistant</a></div>
       <div class="entity-canvas">${fields || `<button class="drop-empty" data-action="open-entity-picker" ${location}><ha-icon icon="mdi:plus-circle-outline"></ha-icon><span>Add a helper field</span></button>`}</div>
-      <div class="form-builder-action"><strong>2. Choose what happens on submit</strong><label><span>SUBMIT SCRIPT OR AUTOMATION</span><select data-form-target ${location}><option value="">Choose a script or automation</option>${scripts.length ? `<optgroup label="Scripts">${runnableOptions(scripts)}</optgroup>` : ""}${automations.length ? `<optgroup label="Automations">${runnableOptions(automations)}</optgroup>` : ""}</select></label>${runnable.length ? "" : `<p>No scripts or automations found. <a href="/config/script">Create one in Home Assistant</a>, then reopen this editor.</p>`}<label><span>BUTTON LABEL</span><input data-form-action-name ${location} value="${escapeHtml(action?.name || "Submit")}" maxlength="100" ${action ? "" : "disabled"}></label><p>Save text, number, and date fields first. The selected script or automation reads the helper values from Home Assistant.</p></div>
+      <div class="form-builder-action"><strong>2. Choose what happens on submit</strong><label><span>SUBMIT SCRIPT OR AUTOMATION</span><select data-form-target ${location}><option value="">Choose a script or automation</option>${scripts.length ? `<optgroup label="Scripts">${runnableOptions(scripts)}</optgroup>` : ""}${automations.length ? `<optgroup label="Automations">${runnableOptions(automations)}</optgroup>` : ""}</select></label>${runnable.length ? "" : `<p>No scripts or automations found. <a href="/config/script">Create one in Home Assistant</a>, then reopen this editor.</p>`}<label><span>BUTTON LABEL</span><input data-form-action-name ${location} value="${escapeHtml(action?.name || "Submit")}" maxlength="100" ${action ? "" : "disabled"}></label>${draftFields ? `<label><span>Service or script</span><input data-action-index="${Math.max(0, (section.actions || []).indexOf(action))}" data-action-service-call ${location} value="${escapeHtml([action?.domain, action?.service].filter(Boolean).join("."))}" placeholder="script.my_script"></label><label><span>Service data (JSON)</span><input data-action-index="${Math.max(0, (section.actions || []).indexOf(action))}" data-action-json ${location} value="${escapeHtml(action?.data ? JSON.stringify(action.data) : "")}" placeholder='{"name":"{{ name }}"}'></label>` : "<p>Helper values are saved in Home Assistant before submitting.</p>"}</div>
     </div>`;
   }
 
@@ -871,7 +1030,7 @@ class BiofectsButlerPanel extends HTMLElement {
     try {
       const result = await this._hass.callWS({ type: "biofects_butler/convert_lovelace_yaml", yaml: source });
       const converted = result.panel;
-      const screen = this._draft.screens[screenIndex];
+      const screen = editingLayout(this, screenIndex);
       const current = screen.sections[sectionIndex];
       if (converted.full_page && screen.sections.length > 1
         && !confirm("This YAML requests full width. Converting this screen to Full Page removes its other panels. Continue?")) return;
@@ -904,7 +1063,7 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _homeSidebarEditor(section, screenIndex, sectionIndex) {
-    const screen = this._draft.screens[screenIndex];
+    const screen = editingLayout(this, screenIndex);
     const pages = this._draft.screens.filter((screen) => screen.screen_id !== "home");
     const entries = (section.actions || []).map((action, actionIndex) => ({ action, actionIndex }))
       .filter(({ action }) => action.type === "navigate")
@@ -947,7 +1106,7 @@ class BiofectsButlerPanel extends HTMLElement {
   _renderEditorDialog() {
     const dialog = this._editorDialog;
     if (!dialog) return "";
-    const section = this._draft.screens[dialog.screen].sections[dialog.section];
+    const section = editingLayout(this, dialog.screen).sections[dialog.section];
     if (dialog.type === "yaml") {
       return `<div class="editor-modal" data-action="close-editor-dialog"><div class="editor-modal-card yaml-import-card" data-dialog-card><header><div><p class="eyebrow">CONVERT LOVELACE</p><h2>Paste card YAML</h2></div><button data-action="close-editor-dialog" title="Close">×</button></header><p class="dialog-copy">Paste a standard Lovelace card, card stack, or entire view. Butler converts entities and supported tap actions into editable native configuration; it does not run custom card JavaScript.</p><textarea data-panel-yaml spellcheck="false" placeholder="type: entities&#10;title: Kitchen&#10;entities:&#10;  - light.kitchen&#10;  - sensor.kitchen_temperature"></textarea><div class="yaml-supported"><strong>SUPPORTED</strong><span>Standard entity-based cards, button actions, stacks, and custom:mealie-recipe-browser</span></div><div class="button-row"><button data-action="close-editor-dialog">Cancel</button><button class="primary" data-action="apply-panel-yaml" data-screen="${dialog.screen}" data-section="${dialog.section}">Convert and Apply</button></div></div></div>`;
     }
@@ -983,7 +1142,26 @@ class BiofectsButlerPanel extends HTMLElement {
     const attributeKeys = [...syntheticAttributes, "state", "last_updated", ...Object.entries(state?.attributes || {}).filter(([key, value]) => !hiddenAttributes.has(key) && !key.endsWith("_unit") && ["string", "number", "boolean"].includes(typeof value)).map(([key]) => key)];
     const selectedAttributes = new Set(binding.display_attributes || []);
     const attributeOptions = attributeKeys.map((key) => `<label class="attribute-option"><input type="checkbox" data-binding-attribute="${escapeHtml(key)}" data-screen="${dialog.screen}" data-section="${dialog.section}" data-binding="${dialog.binding}" ${selectedAttributes.has(key) ? "checked" : ""}><span>${escapeHtml(label(key))}</span><small>${escapeHtml(key === "state" ? state?.state || "unknown" : key === "last_updated" ? "Relative update time" : key === "climate_operation" ? "Action, mode, preset and target" : key === "climate_current" ? "Current temperature and humidity" : String(state?.attributes?.[key] ?? ""))}</small></label>`).join("");
-    return `<div class="editor-modal" data-action="close-editor-dialog"><div class="editor-modal-card" data-dialog-card><header><div class="dialog-title"><ha-icon icon="${escapeHtml(icon)}"></ha-icon><div><p class="eyebrow">EDIT CARD</p><h2>${escapeHtml(binding.name || name)}</h2></div></div><button data-action="close-editor-dialog" title="Close">×</button></header><div class="dialog-fields"><label>DISPLAY NAME<input data-binding-name data-screen="${dialog.screen}" data-section="${dialog.section}" data-binding="${dialog.binding}" value="${escapeHtml(binding.name || "")}" placeholder="${escapeHtml(name)}" maxlength="100"></label><label>ICON OVERRIDE<button class="icon-picker-button" data-action="open-icon-browser" data-screen="${dialog.screen}" data-section="${dialog.section}" data-binding="${dialog.binding}"><ha-icon icon="${escapeHtml(binding.icon || state?.attributes?.icon || icon)}"></ha-icon><span>${escapeHtml(binding.icon || "Choose an MDI icon")}</span><ha-icon icon="mdi:magnify"></ha-icon></button></label><label>HUD ROLE<select data-binding-role data-screen="${dialog.screen}" data-section="${dialog.section}" data-binding="${dialog.binding}">${BINDING_ROLES.map((value) => `<option value="${value}" ${role === value ? "selected" : ""}>${label(value)}</option>`).join("")}</select></label><label>WHEN TAPPED<select data-binding-tap-mode data-screen="${dialog.screen}" data-section="${dialog.section}" data-binding="${dialog.binding}"><option value="none" ${tapMode === "none" ? "selected" : ""}>No action</option><option value="more_info" ${tapMode === "more_info" ? "selected" : ""}>Open controls</option><option value="toggle" ${tapMode === "toggle" ? "selected" : ""}>Toggle / run</option><option value="activate" ${tapMode === "activate" ? "selected" : ""}>Activate</option></select></label><label>GRAPH STYLE<select data-binding-graph-type data-screen="${dialog.screen}" data-section="${dialog.section}" data-binding="${dialog.binding}"><option value="auto" ${graphType === "auto" ? "selected" : ""}>Automatic</option><option value="line" ${graphType === "line" ? "selected" : ""}>Line</option><option value="bars" ${graphType === "bars" ? "selected" : ""}>Bars</option><option value="gauge" ${graphType === "gauge" ? "selected" : ""}>Gauge</option><option value="none" ${graphType === "none" ? "selected" : ""}>None</option></select></label></div><section class="attribute-picker"><h3>DASHBOARD DETAILS</h3><p>Select up to 20 state attributes to show on the native card.</p><div class="attribute-options">${attributeOptions}</div></section><footer><button class="danger" data-action="remove-binding" data-screen="${dialog.screen}" data-section="${dialog.section}" data-binding="${dialog.binding}">Remove Card</button><button class="primary" data-action="close-editor-dialog">Done</button></footer></div></div>`;
+    return `<div class="editor-modal" data-action="close-editor-dialog"><div class="editor-modal-card" data-dialog-card><header><div class="dialog-title"><ha-icon icon="${escapeHtml(icon)}"></ha-icon><div><p class="eyebrow">EDIT CARD</p><h2>${escapeHtml(binding.name || name)}</h2></div></div><button data-action="close-editor-dialog" title="Close">×</button></header><div class="dialog-fields"><label>DISPLAY NAME<input data-binding-name data-screen="${dialog.screen}" data-section="${dialog.section}" data-binding="${dialog.binding}" value="${escapeHtml(binding.name || "")}" placeholder="${escapeHtml(name)}" maxlength="100"></label><label>ICON OVERRIDE<button class="icon-picker-button" data-action="open-icon-browser" data-screen="${dialog.screen}" data-section="${dialog.section}" data-binding="${dialog.binding}"><ha-icon icon="${escapeHtml(binding.icon || state?.attributes?.icon || icon)}"></ha-icon><span>${escapeHtml(binding.icon || "Choose an MDI icon")}</span><ha-icon icon="mdi:magnify"></ha-icon></button></label><label>HUD ROLE<select data-binding-role data-screen="${dialog.screen}" data-section="${dialog.section}" data-binding="${dialog.binding}">${BINDING_ROLES.map((value) => `<option value="${value}" ${role === value ? "selected" : ""}>${label(value)}</option>`).join("")}</select></label><label>WHEN TAPPED<select data-binding-tap-mode data-screen="${dialog.screen}" data-section="${dialog.section}" data-binding="${dialog.binding}"><option value="none" ${tapMode === "none" ? "selected" : ""}>No action</option><option value="more_info" ${tapMode === "more_info" ? "selected" : ""}>Open controls</option><option value="toggle" ${tapMode === "toggle" ? "selected" : ""}>Toggle / run</option><option value="activate" ${tapMode === "activate" ? "selected" : ""}>Activate</option></select></label><label>GRAPH STYLE<select data-binding-graph-type data-screen="${dialog.screen}" data-section="${dialog.section}" data-binding="${dialog.binding}"><option value="auto" ${graphType === "auto" ? "selected" : ""}>Automatic</option><option value="line" ${graphType === "line" ? "selected" : ""}>Line</option><option value="bars" ${graphType === "bars" ? "selected" : ""}>Bars</option><option value="gauge" ${graphType === "gauge" ? "selected" : ""}>Gauge</option><option value="none" ${graphType === "none" ? "selected" : ""}>None</option></select></label></div>${this._cardActionSettings(section, binding, dialog)}<section class="attribute-picker"><h3>DASHBOARD DETAILS</h3><p>Select up to 20 state attributes to show on the native card.</p><div class="attribute-options">${attributeOptions}</div></section><footer><button class="danger" data-action="remove-binding" data-screen="${dialog.screen}" data-section="${dialog.section}" data-binding="${dialog.binding}">Remove Card</button><button class="primary" data-action="close-editor-dialog">Done</button></footer></div></div>`;
+  }
+
+  _cardActionSettings(section, binding, dialog) {
+    const location = `data-screen="${dialog.screen}" data-section="${dialog.section}" data-binding="${dialog.binding}"`;
+    const rows = ["tap", "hold"].map((gesture) => {
+      const action = (section.actions || []).find((item) => item.gesture === gesture && (item.source_id || item.target_id) === binding.target_id);
+      const attrs = `${location} data-card-gesture="${gesture}"`;
+      const kinds = [["", "Default"], ["more_info", "Open controls"], ["toggle", "Toggle entity"], ["activate", "Run scene, script or automation"], ["navigate", "Open page"], ["call_service", "Call service"]];
+      const options = kinds.filter(([kind]) => kind !== "activate" || /^(scene|script|automation)\./.test(binding.target_id))
+        .map(([kind, name]) => `<option value="${kind}" ${(action?.type || "") === kind ? "selected" : ""}>${name}</option>`).join("");
+      const target = action?.type === "navigate" ? `<label>Page<select ${attrs} data-card-action="target_id">${this._draft.screens.map((page) => `<option value="${escapeHtml(page.screen_id)}" ${page.screen_id === action.target_id ? "selected" : ""}>${escapeHtml(page.title)}</option>`).join("")}</select></label>` : "";
+      const destination = this._draft.screens.find((page) => page.screen_id === action?.target_id);
+      const viewTarget = action?.type === "navigate" && destination?.views?.length
+        ? `<label>View<select ${attrs} data-card-action="view_id"><option value="">Main view</option>${destination.views.map((view) => `<option value="${escapeHtml(view.screen_id)}" ${view.screen_id === action.view_id ? "selected" : ""}>${escapeHtml(view.title)}</option>`).join("")}</select></label>`
+        : "";
+      const service = action?.type === "call_service" ? `<label>Service<input ${attrs} data-card-action="service" value="${escapeHtml([action.domain, action.service].join("."))}"></label><label>Target entity<input ${attrs} data-card-action="target_id" value="${escapeHtml(action.target_id || "")}"></label><label>Service data (JSON)<input ${attrs} data-card-action="data" value="${escapeHtml(JSON.stringify(action.data || {}))}"></label>` : "";
+      return `<div><label>${label(gesture)} action<select ${attrs} data-card-action="type">${options}</select></label>${target}${viewTarget}${service}</div>`;
+    }).join("");
+    return `<section class="attribute-picker"><h3>Card actions</h3>${rows}</section>`;
   }
 
   _iconBrowserResults(query = "") {
@@ -1087,7 +1265,7 @@ class BiofectsButlerPanel extends HTMLElement {
         return;
       }
       const [screenIndex, sectionIndex] = host.dataset.entitySelector.split("-").map(Number);
-      const section = this._draft.screens[screenIndex].sections[sectionIndex];
+      const section = editingLayout(this, screenIndex).sections[sectionIndex];
       const selector = document.createElement("ha-selector");
       selector.hass = this._hass;
       selector.selector = { entity: { multiple: true } };
@@ -1104,7 +1282,7 @@ class BiofectsButlerPanel extends HTMLElement {
     this.shadowRoot.querySelectorAll("[data-action-entity-selector]").forEach((host) => {
       if (host.firstElementChild) return;
       const [screenIndex, sectionIndex, actionIndex] = host.dataset.actionEntitySelector.split("-").map(Number);
-      const action = this._draft.screens[screenIndex].sections[sectionIndex].actions[actionIndex];
+      const action = editingLayout(this, screenIndex).sections[sectionIndex].actions[actionIndex];
       const selector = document.createElement("ha-selector");
       selector.hass = this._hass;
       selector.selector = { entity: {} };
@@ -1116,7 +1294,7 @@ class BiofectsButlerPanel extends HTMLElement {
       if (host.firstElementChild) return;
       const [screenIndex, sectionIndex, ...roleParts] = host.dataset.recipeEntitySelector.split("-");
       const role = roleParts.join("-");
-      const section = this._draft.screens[Number(screenIndex)].sections[Number(sectionIndex)];
+      const section = editingLayout(this, Number(screenIndex)).sections[Number(sectionIndex)];
       const selector = document.createElement("ha-selector");
       selector.hass = this._hass;
       selector.selector = { entity: { domain: host.dataset.entityDomain } };
@@ -1133,7 +1311,7 @@ class BiofectsButlerPanel extends HTMLElement {
     this.shadowRoot.querySelectorAll("[data-binding-entities-selector]").forEach((host) => {
       if (host.firstElementChild) return;
       const [screenIndex, sectionIndex, bindingIndex] = host.dataset.bindingEntitiesSelector.split("-").map(Number);
-      const binding = this._draft.screens[screenIndex].sections[sectionIndex].bindings[bindingIndex];
+      const binding = editingLayout(this, screenIndex).sections[sectionIndex].bindings[bindingIndex];
       const selector = document.createElement("ha-selector");
       selector.hass = this._hass;
       selector.selector = { entity: { multiple: true } };
@@ -1180,6 +1358,9 @@ class BiofectsButlerPanel extends HTMLElement {
       await this[`_${action.replace("-profile", "Profile")}`]?.();
       return;
     }
+    if (action === "save-draft") { await this._saveDraft(); return; }
+    if (action === "open-draft") { this._openDraft(button.dataset.profileId); return; }
+    if (action === "restore-profile") { await this._restoreProfile(); return; }
     if (action === "select-profile-button") {
       this._selectProfile(button.dataset.profileId);
       return;
@@ -1192,14 +1373,40 @@ class BiofectsButlerPanel extends HTMLElement {
     if (!this._draft) return;
     const structuralHomeActions = new Set(["remove-screen", "move-screen"]);
     const targetScreen = this._draft.screens[Number(button.dataset.screen ?? button.dataset.index)];
-    if (structuralHomeActions.has(action) && targetScreen?.screen_id === "home") return;
+    if (!this._draft.layout_center && structuralHomeActions.has(action) && targetScreen?.screen_id === "home") return;
     if (action === "add-screen") this._addScreen();
+    if (action === "enable-layout-center") this._enableLayoutCenter();
+    if (action === "select-page-view" || action === "add-page-view" || action === "remove-page-view") {
+      const page = this._draft.screens.find((item) => item.screen_id === this._activeScreenId)
+        || this._draft.screens[0];
+      if (action === "select-page-view") this._activeViewId = button.dataset.viewId || null;
+      if (action === "add-page-view" && (page.views || []).length < 8) {
+        const view = {screen_id: `view_${Date.now()}`, title: "New view", composition: "freeform_grid", sections: []};
+        page.views ||= [];
+        page.views.push(view);
+        this._activeViewId = view.screen_id;
+        if (!this._draft.layout_center) this._enableLayoutCenter();
+      }
+      if (action === "remove-page-view") {
+        page.views = (page.views || []).filter((view) => view.screen_id !== this._activeViewId);
+        for (const candidate of this._draft.screens) for (const view of [candidate, ...(candidate.views || [])]) {
+          for (const section of view.sections) for (const item of section.actions || []) {
+            if (item.type === "navigate" && item.target_id === page.screen_id && item.view_id === this._activeViewId) delete item.view_id;
+          }
+        }
+        this._activeViewId = null;
+      }
+      this._activeSectionSlot = null;
+      this._canvasCard = null;
+      this._editorDialog = null;
+    }
     if (action === "add-sidebar-item") this._addSidebarItem(Number(button.dataset.screen), Number(button.dataset.section));
-    if (action === "remove-sidebar-item") this._draft.screens[Number(button.dataset.screen)].sections[Number(button.dataset.section)].actions.splice(Number(button.dataset.index), 1);
+    if (action === "remove-sidebar-item") editingLayout(this, Number(button.dataset.screen)).sections[Number(button.dataset.section)].actions.splice(Number(button.dataset.index), 1);
     if (action === "move-sidebar-item") this._moveSidebarItem(Number(button.dataset.screen), Number(button.dataset.section), Number(button.dataset.index), Number(button.dataset.direction));
     if (action === "move-sidebar-across") this._moveSidebarAcross(Number(button.dataset.screen), Number(button.dataset.section), Number(button.dataset.index), button.dataset.destination);
     if (action === "select-screen") {
       this._activeScreenId = button.dataset.screenId;
+      this._activeViewId = null;
       this._activeSectionSlot = null;
     }
     if (action === "select-panel") {
@@ -1207,23 +1414,23 @@ class BiofectsButlerPanel extends HTMLElement {
       this._canvasCard = null;
     }
     if (action === "sections-flow") {
-      const screen = this._draft.screens[Number(button.dataset.screen)];
+      const screen = editingLayout(this, Number(button.dataset.screen));
       this._rememberGridLayout(screen);
       screen.grid_columns = 12;screen.grid_row_height = 120;screen.grid_gap = 16;
       screen.sections.forEach((section) => { delete section.grid_column;delete section.grid_row;section.column_span = 6;section.row_span = 3; });
     }
     if (action === "select-canvas-card") {
-      const section = this._draft.screens[Number(button.dataset.screen)].sections[Number(button.dataset.section)];
+      const section = editingLayout(this, Number(button.dataset.screen)).sections[Number(button.dataset.section)];
       this._activeSectionSlot = section.slot;
       this._canvasCard = {sectionId:section.section_id,entityId:section.bindings[Number(button.dataset.binding)].target_id};
     }
     if (action === "add-library-entity") {
-      const index = Number(button.dataset.screen), screen = this._draft.screens[index];
+      const index = Number(button.dataset.screen), screen = editingLayout(this, index);
       this._addCanvasEntity(index, screen.sections.findIndex((section) => section.slot === this._activeSectionSlot), button.dataset.libraryEntity);
     }
     if (action === "add-library-panel") this._addFreeformSection(Number(button.dataset.screen),button.dataset.panelType);
     if (action === "duplicate-canvas-panel") {
-      const screen = this._draft.screens[Number(button.dataset.screen)];
+      const screen = editingLayout(this, Number(button.dataset.screen));
       if (screen.sections.length < 20) {
         const original = screen.sections[Number(button.dataset.section)];
         this._addFreeformSection(Number(button.dataset.screen),original.type);
@@ -1232,22 +1439,46 @@ class BiofectsButlerPanel extends HTMLElement {
         delete fresh.grid_column;delete fresh.grid_row;
       } else this._message = "This screen has 20 panels.";
     }
+    if (action === "copy-card-to-view" || action === "move-card-to-view") {
+      const choice = button.closest("[data-card-transfer]")?.querySelector("select")?.value;
+      if (choice) {
+        const [pageIndex, viewId, panelIndex] = choice.split(":");
+        const page = this._draft.screens[Number(pageIndex)];
+        const view = [page, ...(page?.views || [])].find((item) => item?.screen_id === viewId);
+        const source = editingLayout(this, Number(button.dataset.screen))?.sections[Number(button.dataset.section)];
+        const copied = action === "copy-card-to-view";
+        if (transferCanvasBinding(this, source, view?.sections[Number(panelIndex)], Number(button.dataset.binding), null, copied)) {
+          this._canvasCard = null;
+          this._activeSectionSlot = source.slot;
+          this._message = copied ? "Card copied with its actions." : "Card moved with its actions.";
+        }
+      }
+    }
+    if (action === "copy-panel-to-view" || action === "move-panel-to-view") {
+      const choice = button.closest("[data-panel-transfer]")?.querySelector("select")?.value;
+      if (choice) {
+        const [pageIndex, viewId] = choice.split(":");
+        const page = this._draft.screens[Number(pageIndex)];
+        const destination = [page, ...(page?.views || [])].find((view) => view?.screen_id === viewId);
+        this._transferPanel(editingLayout(this, Number(button.dataset.screen)), Number(button.dataset.section), destination, action === "move-panel-to-view");
+      }
+    }
     if (action === "nudge-panel") this._adjustPanel(Number(button.dataset.screen), Number(button.dataset.section), "nudge", button.dataset.direction);
     if (action === "reorder-canvas-card") {
-      const screen = this._draft.screens[Number(button.dataset.screen)], section = screen.sections[Number(button.dataset.section)];
+      const screen = editingLayout(this, Number(button.dataset.screen)), section = screen.sections[Number(button.dataset.section)];
       const from = Number(button.dataset.binding), to = from + Number(button.dataset.direction);
       if (to >= 0 && to < section.bindings.length) [section.bindings[from],section.bindings[to]] = [section.bindings[to],section.bindings[from]];
     }
-    if (action === "undo-grid") this._undoGridLayout(this._draft.screens[Number(button.dataset.screen)]);
+    if (action === "undo-grid") this._undoGridLayout(editingLayout(this, Number(button.dataset.screen)));
     if (action === "grid-viewport") this._gridViewport = button.dataset.viewport;
     if (action === "grid-preset") this._applyGridPreset(Number(button.dataset.screen), button.dataset.preset);
     if (action === "auto-grid") {
-      const screen = this._draft.screens[Number(button.dataset.screen)];
+      const screen = editingLayout(this, Number(button.dataset.screen));
       this._rememberGridLayout(screen);
       screen.sections.forEach((section) => { delete section.grid_column; delete section.grid_row; });
     }
     if (action === "place-grid-panel") {
-      const screen = this._draft.screens[Number(button.dataset.screen)];
+      const screen = editingLayout(this, Number(button.dataset.screen));
       const section = screen.sections.find((section) => section.slot === this._activeSectionSlot);
       if (section) {
         this._rememberGridLayout(screen);
@@ -1264,15 +1495,29 @@ class BiofectsButlerPanel extends HTMLElement {
     if (action === "move-screen") this._move(this._draft.screens, Number(button.dataset.index), Number(button.dataset.direction));
     if (action === "add-section") this._addSection(Number(button.dataset.screen), button.dataset.slot);
     if (action === "add-freeform-section") this._addFreeformSection(Number(button.dataset.screen), button.dataset.panelType);
-    if (action === "remove-section") this._draft.screens[Number(button.dataset.screen)].sections.splice(Number(button.dataset.index), 1);
+    if (action === "remove-section") editingLayout(this, Number(button.dataset.screen)).sections.splice(Number(button.dataset.index), 1);
     if (action === "toggle-panel-height") {
-      const section = this._draft.screens[Number(button.dataset.screen)].sections[Number(button.dataset.section)];
+      const section = editingLayout(this, Number(button.dataset.screen)).sections[Number(button.dataset.section)];
       if (section.panel_height === "full_height") delete section.panel_height; else section.panel_height = "full_height";
     }
-    if (action === "move-section") this._move(this._draft.screens[Number(button.dataset.screen)].sections, Number(button.dataset.index), Number(button.dataset.direction));
+    if (action === "move-section") this._move(editingLayout(this, Number(button.dataset.screen)).sections, Number(button.dataset.index), Number(button.dataset.direction));
+    if (action === "add-input-field" || action === "remove-input-field") {
+      const section = editingLayout(this, Number(button.dataset.screen)).sections[Number(button.dataset.section)];
+      section.form_fields ||= [];
+      if (action === "remove-input-field") section.form_fields.splice(Number(button.dataset.index), 1);
+      else if (section.form_fields.length < 24) {
+        let number = section.form_fields.length + 1;
+        while (section.form_fields.some((field) => field.key === `field_${number}`)) number++;
+        section.form_fields.push({key: `field_${number}`, label: `Field ${number}`, kind: "text"});
+        section.actions ||= [];
+        const submit = section.actions.find((item) => item.role === "form_submit");
+        if (submit) section.actions = [submit, ...section.actions.filter((item) => item !== submit)];
+        else section.actions.unshift({gesture: "tap", type: "call_service", role: "form_submit", name: "Submit", domain: "script", service: "turn_on"});
+      }
+    }
     if (action === "add-section-action") this._addSectionAction(Number(button.dataset.screen), Number(button.dataset.section));
     if (action === "add-quick-command") {
-      const section = this._draft.screens[Number(button.dataset.screen)].sections[Number(button.dataset.section)];
+      const section = editingLayout(this, Number(button.dataset.screen)).sections[Number(button.dataset.section)];
       const scriptService = Object.keys(this._hass.states || {}).find((entityId) => entityId.startsWith("script."))?.substring(7) || "turn_on";
       section.type = "quick_commands";
       section.actions ||= [];
@@ -1280,11 +1525,11 @@ class BiofectsButlerPanel extends HTMLElement {
     }
     if (action === "add-form-action") this._addFormAction(Number(button.dataset.screen), Number(button.dataset.section));
     if (action === "add-form-action") {
-      const section = this._draft.screens[Number(button.dataset.screen)].sections[Number(button.dataset.section)];
+      const section = editingLayout(this, Number(button.dataset.screen)).sections[Number(button.dataset.section)];
       section.actions ||= [];
       section.actions.push({ gesture: "tap", type: "call_service", role: section.actions.some((item) => item.role === "form_submit") ? "form_reset" : "form_submit", name: "Submit", domain: "calendar", service: "create_event" });
     }
-    if (action === "remove-section-action") this._draft.screens[Number(button.dataset.screen)].sections[Number(button.dataset.section)].actions.splice(Number(button.dataset.index), 1);
+    if (action === "remove-section-action") editingLayout(this, Number(button.dataset.screen)).sections[Number(button.dataset.section)].actions.splice(Number(button.dataset.index), 1);
     if (action === "open-entity-picker") this._editorDialog = { type: "add", screen: Number(button.dataset.screen), section: Number(button.dataset.section), domain: button.dataset.entityDomain || null };
     if (action === "toggle-picker-entity") {
       this._togglePickerEntity(button);
@@ -1304,7 +1549,7 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _togglePickerEntity(button) {
-    const section = this._draft.screens[Number(button.dataset.screen)].sections[Number(button.dataset.section)];
+    const section = editingLayout(this, Number(button.dataset.screen)).sections[Number(button.dataset.section)];
     const targetId = button.dataset.entityId;
     const existingIds = new Set((section.bindings || []).filter((binding) => binding.kind === "entity").map((binding) => binding.target_id));
     const wasEmpty = existingIds.size === 0;
@@ -1319,7 +1564,7 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _refreshPickerEntity(button) {
-    const section = this._draft.screens[Number(button.dataset.screen)].sections[Number(button.dataset.section)];
+    const section = editingLayout(this, Number(button.dataset.screen)).sections[Number(button.dataset.section)];
     const selected = (section.bindings || []).some((binding) => binding.kind === "entity" && binding.target_id === button.dataset.entityId);
     const state = this._hass?.states?.[button.dataset.entityId];
     const icon = state?.attributes?.icon || this._defaultIcon(button.dataset.entityId, state?.attributes?.device_class);
@@ -1341,13 +1586,13 @@ class BiofectsButlerPanel extends HTMLElement {
       return;
     }
     if (event.target.dataset.sectionSecondaryHeading !== undefined) {
-      const section = this._draft.screens[Number(event.target.dataset.screen)].sections[Number(event.target.dataset.section)];
+      const section = editingLayout(this, Number(event.target.dataset.screen)).sections[Number(event.target.dataset.section)];
       const heading = event.target.value.trim();
       if (heading) section.secondary_title = heading; else delete section.secondary_title;
       return;
     }
     if (event.target.dataset.sectionHeading !== undefined) {
-      const section = this._draft.screens[Number(event.target.dataset.screen)].sections[Number(event.target.dataset.section)];
+      const section = editingLayout(this, Number(event.target.dataset.screen)).sections[Number(event.target.dataset.section)];
       const heading = event.target.value.trim();
       if (heading) section.title = heading; else delete section.title;
       return;
@@ -1441,7 +1686,7 @@ class BiofectsButlerPanel extends HTMLElement {
     }
     if (!this._draft) return;
     if (element.dataset.quickPanel !== undefined) {
-      const section = this._draft.screens[Number(element.dataset.screen)].sections[Number(element.value)];
+      const section = editingLayout(this, Number(element.dataset.screen)).sections[Number(element.value)];
       this._activeSectionSlot = section.slot; this._canvasCard = null; this._render(); return;
     }
     if (element.dataset.quickPosition !== undefined || element.dataset.quickSize !== undefined) {
@@ -1450,13 +1695,17 @@ class BiofectsButlerPanel extends HTMLElement {
       this._render(); return;
     }
     if (element.dataset.formTarget !== undefined) {
-      const section = this._draft.screens[Number(element.dataset.screen)].sections[Number(element.dataset.section)];
+      const section = editingLayout(this, Number(element.dataset.screen)).sections[Number(element.dataset.section)];
       const target = element.value;
       if (!target) section.actions = (section.actions || []).filter((item) => item.role !== "form_submit");
       else {
         const domain = target.split(".", 1)[0];
         const action = section.actions?.find((item) => item.role === "form_submit") || { gesture: "tap", type: "call_service", role: "form_submit", name: "Submit" };
         Object.assign(action, { gesture: "tap", type: "call_service", role: "form_submit", domain, service: domain === "automation" ? "trigger" : "turn_on", target_id: target });
+        if (domain === "script" && section.form_fields?.length) {
+          action.service = target.split(".")[1];
+          delete action.target_id;
+        }
         section.actions = [action, ...(section.actions || []).filter((item) => item !== action && item.role !== "form_submit")];
       }
       this._render();
@@ -1468,14 +1717,14 @@ class BiofectsButlerPanel extends HTMLElement {
       return;
     }
     if (element.dataset.weatherEntity !== undefined) {
-      const section = this._draft.screens[Number(element.dataset.screen)].sections[Number(element.dataset.section)];
+      const section = editingLayout(this, Number(element.dataset.screen)).sections[Number(element.dataset.section)];
       const retained = (section.bindings || []).filter((binding) => !binding.target_id?.startsWith("weather.") && binding.role !== "weather_source");
       section.bindings = element.value ? [...retained, { kind: "entity", target_id: element.value, role: "weather_source" }] : retained;
       this._render();
       return;
     }
     if (element.dataset.weatherForecast !== undefined) {
-      const section = this._draft.screens[Number(element.dataset.screen)].sections[Number(element.dataset.section)];
+      const section = editingLayout(this, Number(element.dataset.screen)).sections[Number(element.dataset.section)];
       section.forecast_type = element.value;
       return;
     }
@@ -1494,12 +1743,12 @@ class BiofectsButlerPanel extends HTMLElement {
       return;
     }
     if (element.dataset.showPageHeader !== undefined) {
-      const screen = this._draft.screens[Number(element.dataset.screen)];
+      const screen = editingLayout(this, Number(element.dataset.screen));
       if (element.checked) delete screen.show_header; else screen.show_header = false;
       this._render();return;
     }
     if (element.dataset.designTitle !== undefined || element.dataset.designText !== undefined || element.dataset.designImage !== undefined) {
-      const section = this._draft.screens[Number(element.dataset.screen)].sections[Number(element.dataset.section)];
+      const section = editingLayout(this, Number(element.dataset.screen)).sections[Number(element.dataset.section)];
       const field = element.dataset.designTitle !== undefined ? "title" : element.dataset.designText !== undefined ? "secondary_title" : "default_image";
       const value = element.value.trim();
       if (value) section[field] = value; else delete section[field];
@@ -1527,7 +1776,7 @@ class BiofectsButlerPanel extends HTMLElement {
       return;
     }
     if (element.dataset.sectionHeading !== undefined) {
-      const section = this._draft.screens[Number(element.dataset.screen)].sections[Number(element.dataset.section)];
+      const section = editingLayout(this, Number(element.dataset.screen)).sections[Number(element.dataset.section)];
       const heading = element.value.trim();
       if (heading) section.title = heading; else delete section.title;
       return;
@@ -1563,14 +1812,14 @@ class BiofectsButlerPanel extends HTMLElement {
       return;
     }
     if (element.dataset.bindingToggle !== undefined) {
-      const section = this._draft.screens[Number(element.dataset.screen)].sections[Number(element.dataset.section)];
+      const section = editingLayout(this, Number(element.dataset.screen)).sections[Number(element.dataset.section)];
       const binding = section.bindings[Number(element.dataset.binding)];
       this._setBindingTapAction(section, binding.target_id, element.checked ? "toggle" : "none");
       this._render();
       return;
     }
     if (element.dataset.bindingTapMode !== undefined) {
-      const section = this._draft.screens[Number(element.dataset.screen)].sections[Number(element.dataset.section)];
+      const section = editingLayout(this, Number(element.dataset.screen)).sections[Number(element.dataset.section)];
       const binding = section.bindings[Number(element.dataset.binding)];
       this._setBindingTapAction(section, binding.target_id, element.value);
       this._render();
@@ -1579,7 +1828,7 @@ class BiofectsButlerPanel extends HTMLElement {
     if (!element.dataset.profileField && element.dataset.screen === undefined) return;
     if (element.dataset.profileField) this._draft[element.dataset.profileField] = element.value;
     if (element.dataset.screen !== undefined && element.dataset.section === undefined) {
-      const screen = this._draft.screens[Number(element.dataset.screen)];
+      const screen = editingLayout(this, Number(element.dataset.screen));
       if (element.dataset.field === "composition") {
         this._applyComposition(Number(element.dataset.screen), element.value);
         this._render();
@@ -1590,7 +1839,72 @@ class BiofectsButlerPanel extends HTMLElement {
       if (element.dataset.field === "command_layout") { this._render(); return; }
     }
     if (element.dataset.section !== undefined) {
-      const section = this._draft.screens[Number(element.dataset.screen)].sections[Number(element.dataset.section)];
+      const section = editingLayout(this, Number(element.dataset.screen)).sections[Number(element.dataset.section)];
+      if (element.dataset.cardAction !== undefined) {
+        const binding = section.bindings[Number(element.dataset.binding)];
+        const {cardAction, cardGesture} = element.dataset;
+        section.actions ||= [];
+        const index = section.actions.findIndex((item) => item.gesture === cardGesture && (item.source_id || item.target_id) === binding.target_id);
+        if (cardAction === "type") {
+          if (index === -1 && section.actions.length >= 20) { this._message = "This panel has 20 actions."; this._render(); return; }
+          if (index !== -1) section.actions.splice(index, 1);
+          if (element.value) {
+            const item = {gesture: cardGesture, type: element.value, source_id: binding.target_id};
+            if (item.type === "navigate") item.target_id = this._draft.default_screen_id;
+            else if (item.type === "call_service") Object.assign(item, {domain: "script", service: "turn_on"});
+            else item.target_id = binding.target_id;
+            section.actions.push(item);
+          }
+        } else if (index !== -1) {
+          const item = section.actions[index];
+          if (cardAction === "service") {
+            const [domain, service] = element.value.trim().split(".");
+            if (domain && service) Object.assign(item, {domain, service});
+          } else if (cardAction === "data") {
+            try {
+              const data = JSON.parse(element.value || "{}");
+              if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Expected an object");
+              item.data = data;
+              this._message = "";
+            } catch (_) { this._message = "Service data must be a JSON object."; }
+          } else if (cardAction === "view_id") {
+            if (element.value) item.view_id = element.value; else delete item.view_id;
+          } else {
+            if (element.value.trim()) item.target_id = element.value.trim(); else delete item.target_id;
+            if (item.type === "navigate") delete item.view_id;
+          }
+        }
+        this._render();
+        return;
+      }
+      if (element.dataset.formField !== undefined) {
+        const field = section.form_fields[Number(element.dataset.formFieldIndex)];
+        const key = element.dataset.formField;
+        if (key === "required") field.required = element.checked;
+        else if (key === "options") field.options = element.value.split(",").map((value) => value.trim()).filter(Boolean);
+        else if (["minimum", "maximum"].includes(key)) {
+          if (element.value === "") delete field[key]; else field[key] = Number(element.value);
+        } else field[key] = element.value.trim();
+        if (key === "kind") this._render();
+        return;
+      }
+      if (element.dataset.responsiveField !== undefined) {
+        const {viewport, responsiveField} = element.dataset;
+        section.responsive ||= {};
+        const layout = section.responsive[viewport] ||= {};
+        if (element.value === "") delete layout[responsiveField];
+        else layout[responsiveField] = Math.min(Number(element.max), Math.max(Number(element.min), Number(element.value)));
+        if (!Object.keys(layout).length) delete section.responsive[viewport];
+        this._render();
+        return;
+      }
+      if (element.dataset.listField !== undefined) {
+        section.list_detail ||= {};
+        const value = element.value.trim();
+        if (value) section.list_detail[element.dataset.listField] = value;
+        else delete section.list_detail[element.dataset.listField];
+        return;
+      }
       if (element.dataset.formActionName !== undefined) {
         const action = section.actions?.find((item) => item.role === "form_submit");
         if (action) action.name = element.value.trim() || "Submit";
@@ -1616,7 +1930,7 @@ class BiofectsButlerPanel extends HTMLElement {
         const action = section.actions[Number(element.dataset.actionIndex)];
         if (element.dataset.actionField === "type") this._resetAction(action, element.value);
       } else {
-        if (["column_span", "row_span", "grid_column", "grid_row"].includes(element.dataset.field)) this._rememberGridLayout(this._draft.screens[Number(element.dataset.screen)]);
+        if (["column_span", "row_span", "grid_column", "grid_row"].includes(element.dataset.field)) this._rememberGridLayout(editingLayout(this, Number(element.dataset.screen)));
         section[element.dataset.field] = element.type === "number" || ["column_span", "row_span", "grid_column", "grid_row"].includes(element.dataset.field) ? Number(element.value) : element.value;
       }
     }
@@ -1624,7 +1938,7 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _updateActionInput(element) {
-    const section = this._draft.screens[Number(element.dataset.screen)].sections[Number(element.dataset.section)];
+    const section = editingLayout(this, Number(element.dataset.screen)).sections[Number(element.dataset.section)];
     const action = section.actions[Number(element.dataset.actionIndex)];
     if (element.dataset.actionServiceCall !== undefined) {
       const [domain, ...serviceParts] = element.value.trim().split(".");
@@ -1643,7 +1957,7 @@ class BiofectsButlerPanel extends HTMLElement {
 
   _new() {
     const base = `profile_${Date.now()}`;
-    this._draft = {schema_version:1,profile_id:base,name:"New Profile",default_screen_id:"home",screens:[{screen_id:"home",title:"Home",composition:"freeform_grid",grid_columns:12,grid_row_height:120,grid_gap:16,sections:[]}]};
+    this._draft = {schema_version:1,layout_center:true,profile_id:base,name:"New Profile",default_screen_id:"home",screens:[{screen_id:"home",title:"Home",composition:"freeform_grid",grid_columns:12,grid_row_height:120,grid_gap:16,sections:[]}]};
     this._activeWorkspace = "screens";
     this._activeScreenId = "home";
     this._draft.screens.forEach((screen) => this._ensureScreenSections(screen));
@@ -1660,6 +1974,7 @@ class BiofectsButlerPanel extends HTMLElement {
     this._draft.screens.forEach((screen) => this._ensureScreenSections(screen));
     this._loadedProfile = clone(profile);
     this._activeScreenId = this._draft.default_screen_id;
+    this._activeViewId = null;
     this._editorDialog = null;
     this._message = "";
     this._render();
@@ -1672,6 +1987,49 @@ class BiofectsButlerPanel extends HTMLElement {
     this._draft = copy;
     this._selectedId = null;
     this._message = "Duplicated profile is not saved yet.";
+    this._render();
+  }
+
+  async _saveDraft() {
+    if (this._saving || !this._draft) return;
+    this._saving = true;
+    this._render();
+    try {
+      const {profile} = await this._hass.callWS({type: "biofects_butler/save_profile_draft", profile: this._draft});
+      const drafts = (this._draftLibrary?.drafts || []).filter((draft) => draft.profile_id !== profile.profile_id);
+      this._draftLibrary = {...this._draftLibrary, drafts: [...drafts, profile]};
+      this._message = "Draft saved. Displays still use the published profile.";
+    } catch (error) {
+      this._message = error?.message || "Draft could not be saved.";
+    } finally {
+      this._saving = false;
+      this._render();
+    }
+  }
+
+  _openDraft(profileId) {
+    const draft = this._draftLibrary?.drafts?.find((item) => item.profile_id === profileId);
+    if (!draft) return;
+    const current = this._snapshot.profiles.find((item) => item.profile_id === profileId);
+    this._draft = clone(draft);
+    this._selectedId = current?.profile_id || null;
+    this._loadedProfile = current ? clone(current) : null;
+    this._activeScreenId = draft.default_screen_id;
+    this._activeViewId = null;
+    this._activeSectionSlot = null;
+    this._message = "Editing saved draft.";
+    this._render();
+  }
+
+  async _restoreProfile() {
+    if (this._saving || !this._draft || !confirm("Republish the previous layout to its assigned displays?")) return;
+    try {
+      const {profile} = await this._hass.callWS({type: "biofects_butler/restore_profile", profile_id: this._draft.profile_id});
+      await this._load(profile.profile_id);
+      this._message = "Previous layout published.";
+    } catch (error) {
+      this._message = error?.message || "Previous layout could not be restored.";
+    }
     this._render();
   }
 
@@ -1691,7 +2049,10 @@ class BiofectsButlerPanel extends HTMLElement {
           return;
         }
       }
-      const result = await this._hass.callWS({ type: "biofects_butler/save_dashboard_profile", profile: this._draft });
+      const result = await this._hass.callWS({
+        type: "biofects_butler/save_dashboard_profile", profile: this._draft,
+        ...(this._selectedId && this._loadedProfile ? {expected: this._loadedProfile} : {}),
+      });
       await this._load(result.profile.profile_id);
       this._message = "Profile saved.";
     } catch (error) {
@@ -1749,16 +2110,24 @@ class BiofectsButlerPanel extends HTMLElement {
 
   _removeScreen(index) {
     const screen = this._draft.screens[index];
-    if (!screen || screen.screen_id === "home") return;
+    if (!screen || this._draft.screens.length === 1 || (!this._draft.layout_center && screen.screen_id === "home")) return;
     if (!confirm(`Delete dashboard ${screen.title}? Save the profile to make this permanent.`)) return;
     const [removed] = this._draft.screens.splice(index, 1);
+    for (const page of this._draft.screens) {
+      for (const view of [page, ...(page.views || [])]) {
+        for (const section of view.sections) {
+          section.actions = (section.actions || []).filter((action) => action.type !== "navigate" || action.target_id !== removed.screen_id);
+          if (section.form_destination === removed.screen_id) delete section.form_destination;
+        }
+      }
+    }
     if (removed.screen_id === this._draft.default_screen_id) this._draft.default_screen_id = this._draft.screens[0].screen_id;
     if (removed.screen_id === this._activeScreenId) this._activeScreenId = this._draft.screens[0].screen_id;
     this._message = `Dashboard ${removed.title} removed from the draft. Save the profile to apply.`;
   }
 
   _addSection(screenIndex, requestedSlot) {
-    const screen = this._draft.screens[screenIndex];
+    const screen = editingLayout(this, screenIndex);
     if (!screen || screen.composition === "freeform_grid") return;
     const used = new Set(screen.sections.map((section) => section.slot));
     const slotName = COMPOSITIONS[screen.composition].find((candidate) => candidate === requestedSlot && !used.has(candidate));
@@ -1766,7 +2135,7 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _addFreeformSection(screenIndex, type) {
-    const screen = this._draft.screens[screenIndex];
+    const screen = editingLayout(this, screenIndex);
     if (!screen || screen.composition !== "freeform_grid" || screen.sections.length >= 20 || !SECTION_TYPES.includes(type)) return;
     const used = new Set(screen.sections.map((section) => section.slot));
     let index = 1;
@@ -1786,8 +2155,12 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _addSectionAction(screenIndex, sectionIndex) {
-    const section = this._draft.screens[screenIndex].sections[sectionIndex];
+    const section = editingLayout(this, screenIndex).sections[sectionIndex];
     section.actions ||= [];
+    if (section.type === "list_detail") {
+      section.actions.push({ gesture: "tap", type: "call_service", name: "Run action", domain: "script", service: "turn_on" });
+      return;
+    }
     const entityId = section.bindings?.find((binding) => binding.kind === "entity")?.target_id
       || Object.keys(this._hass.states || {})[0];
     section.actions.push(entityId
@@ -1808,7 +2181,7 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _addSidebarItem(screenIndex, sectionIndex) {
-    const screen = this._draft.screens[screenIndex];
+    const screen = editingLayout(this, screenIndex);
     const section = screen.sections[sectionIndex];
     const assigned = new Set(screen.sections.filter((candidate) => ["left_menu", "right_menu"].includes(candidate.slot)).flatMap((candidate) => (candidate.actions || []).filter((action) => action.type === "navigate").map((action) => action.target_id)));
     const page = this._draft.screens.find((candidate) => candidate.screen_id !== "home" && !assigned.has(candidate.screen_id));
@@ -1818,7 +2191,7 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _moveSidebarItem(screenIndex, sectionIndex, actionIndex, direction) {
-    const actions = this._draft.screens[screenIndex].sections[sectionIndex].actions;
+    const actions = editingLayout(this, screenIndex).sections[sectionIndex].actions;
     const positions = actions.map((action, index) => action.type === "navigate" ? index : -1).filter((index) => index >= 0).slice(0, 5);
     const position = positions.indexOf(actionIndex);
     const destination = positions[position + direction];
@@ -1827,7 +2200,7 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _moveSidebarAcross(screenIndex, sectionIndex, actionIndex, destinationSlot) {
-    const screen = this._draft.screens[screenIndex];
+    const screen = editingLayout(this, screenIndex);
     const source = screen.sections[sectionIndex];
     const destination = screen.sections.find((section) => section.slot === destinationSlot);
     if (!destination || (destination.actions || []).filter((action) => action.type === "navigate").length >= 5) return;
@@ -1867,28 +2240,45 @@ class BiofectsButlerPanel extends HTMLElement {
     screen.sections = slots.map((slot, index) => ({ section_id: `${slug(slot)}_${Date.now()}_${index}`, type: slot === "media" ? "media" : slot === "events" ? "events" : "entity_controls", slot, bindings: [], actions: [] }));
   }
 
+  _enableLayoutCenter() {
+    this._draft.layout_center = true;
+    for (const page of this._draft.screens) {
+      for (const layout of [page, ...(page.views || [])]) this._convertToCanvas(layout);
+    }
+    this._activeSectionSlot = null;
+    this._canvasCard = null;
+  }
+
+  _convertToCanvas(screen) {
+    if (screen.composition === "freeform_grid") return;
+    const previousComposition = screen.composition;
+    screen.composition = "freeform_grid";
+    screen.sections.forEach((section, index) => {
+      if (previousComposition === "radial_command_overview" && section.slot === "reactor") section.type = "assistant";
+      if (previousComposition === "security_camera_board" && ["camera_primary", "camera_grid"].includes(section.slot)) section.type = "cameras";
+      if (previousComposition === "focused_control" && section.type === "events" && section.initial_view !== "listWeek") section.initial_view = "month";
+      section.slot = `panel_${index + 1}`;
+      section.column_span = Number(section.column_span || 2);
+      section.row_span = Number(section.row_span || 1);
+    });
+    if (!screen.sections.length) this._seedScreenSections(screen);
+  }
+
   _applyComposition(screenIndex, composition) {
-    const screen = this._draft.screens[screenIndex];
+    const screen = editingLayout(this, screenIndex);
     if (!screen || !Object.hasOwn(COMPOSITIONS, composition) || screen.composition === composition) return;
     const slots = COMPOSITIONS[composition];
     const isHome = screen.screen_id === "home";
     const previousComposition = screen.composition;
-    screen.composition = composition;
     if (composition === "freeform_grid") {
-      if (isHome && previousComposition === "radial_command_overview") {
-        screen.sections = screen.sections.map((section) => section.slot === "reactor" ? { ...section, type: "assistant" } : section);
-      }
-      if (!screen.sections.length) {
-        this._seedScreenSections(screen);
-      } else {
-        screen.sections.forEach((section, index) => {
-          section.slot = `panel_${index + 1}`;
-          section.column_span = Number(section.column_span || 2);
-          section.row_span = Number(section.row_span || 1);
-        });
-      }
+      this._convertToCanvas(screen);
       return;
     }
+    if (screen.sections.length > slots.length) {
+      this._message = "This preset has fewer slots than your current layout. Use a canvas arrangement to keep all panels.";
+      return;
+    }
+    screen.composition = composition;
     if (isHome && previousComposition === "freeform_grid" && composition === "radial_command_overview") {
       const contentSlots = ["overview", "reactor", "media", "events"];
       const mapped = [];
@@ -1934,7 +2324,7 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _bindingAt(element) {
-    return this._draft.screens[Number(element.dataset.screen)].sections[Number(element.dataset.section)].bindings[Number(element.dataset.binding)];
+    return editingLayout(this, Number(element.dataset.screen)).sections[Number(element.dataset.section)].bindings[Number(element.dataset.binding)];
   }
 
   _setBindingTapAction(section, entityId, type) {
@@ -1945,9 +2335,9 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _removeBinding(screenIndex, sectionIndex, bindingIndex) {
-    const section = this._draft.screens[screenIndex].sections[sectionIndex];
+    const section = editingLayout(this, screenIndex).sections[sectionIndex];
     const [binding] = section.bindings.splice(bindingIndex, 1);
-    if (binding?.kind === "entity") section.actions = (section.actions || []).filter((action) => action.target_id !== binding.target_id);
+    if (binding?.kind === "entity") section.actions = (section.actions || []).filter((action) => (action.source_id || action.target_id) !== binding.target_id);
   }
 
   _onCanvasResize(event) {
@@ -1955,7 +2345,7 @@ class BiofectsButlerPanel extends HTMLElement {
     if (!handle || (event.pointerType === "mouse" && event.button !== 0)) return;
     event.preventDefault();
     event.stopPropagation();
-    const screen = this._draft.screens[Number(handle.dataset.resizeScreen)];
+    const screen = editingLayout(this, Number(handle.dataset.resizeScreen));
     const index = Number(handle.dataset.resizeIndex);
     const section = screen.sections[index];
     const placement = dashboardGridPlacements(screen)[index];
@@ -2026,10 +2416,10 @@ class BiofectsButlerPanel extends HTMLElement {
       event.preventDefault();
       const item = JSON.parse(libraryData), cell = event.target.closest(".canvas-cell"), panel = event.target.closest("[data-drop-section]");
       const screenIndex = Number(cell?.dataset.screen ?? panel?.dataset.dropScreen);
-      if (!Number.isInteger(screenIndex) || !this._draft.screens[screenIndex]) return;
+      if (!Number.isInteger(screenIndex) || !editingLayout(this, screenIndex)) return;
       if (item.entityId) this._addCanvasEntity(screenIndex,panel ? Number(panel.dataset.dropSection) : -1,item.entityId,cell ? {column:Number(cell.dataset.gridColumn),row:Number(cell.dataset.gridRow)} : null);
       else if (item.type && cell) {
-        const screen = this._draft.screens[screenIndex], count = screen.sections.length;
+        const screen = editingLayout(this, screenIndex), count = screen.sections.length;
         this._addFreeformSection(screenIndex,item.type);
         if (screen.sections.length > count) Object.assign(screen.sections[screen.sections.length - 1],{grid_column:Number(cell.dataset.gridColumn),grid_row:Number(cell.dataset.gridRow)});
       }
@@ -2039,7 +2429,7 @@ class BiofectsButlerPanel extends HTMLElement {
     const movingCard = event.dataTransfer.getData("application/x-butler-binding");
     if (cell && movingCard) {
       event.preventDefault();
-      const source = JSON.parse(movingCard), index = Number(cell.dataset.screen), screen = this._draft.screens[index];
+      const source = JSON.parse(movingCard), index = Number(cell.dataset.screen), screen = editingLayout(this, index);
       const count = screen.sections.length;
       this._addFreeformSection(index,"entity_controls");
       if (screen.sections.length === count) { this._message = "This screen has 20 panels.";this._render();return; }
@@ -2053,9 +2443,9 @@ class BiofectsButlerPanel extends HTMLElement {
       event.preventDefault();
       const source = JSON.parse(encodedPanel);
       if (source.screen !== Number(cell.dataset.screen)) return;
-      const section = this._draft.screens[source.screen]?.sections.find((section) => section.section_id === source.id);
+      const section = editingLayout(this, source.screen)?.sections.find((section) => section.section_id === source.id);
       if (!section) return;
-      this._rememberGridLayout(this._draft.screens[source.screen]);
+      this._rememberGridLayout(editingLayout(this, source.screen));
       Object.assign(section, {grid_column:Number(cell.dataset.gridColumn), grid_row:Number(cell.dataset.gridRow)});
       this._activeSectionSlot = section.slot;
       this._render();
@@ -2066,9 +2456,9 @@ class BiofectsButlerPanel extends HTMLElement {
     if (destinationPanel && panelEncoded) {
       event.preventDefault();
       const source = JSON.parse(panelEncoded);
-      const sourceScreen = this._draft.screens[source.screen];
+      const sourceScreen = editingLayout(this, source.screen);
       const destinationScreenIndex = Number(destinationPanel.dataset.panelScreen);
-      if (sourceScreen !== this._draft.screens[destinationScreenIndex]) return;
+      if (sourceScreen !== editingLayout(this, destinationScreenIndex)) return;
       const sourceIndex = sourceScreen.sections.findIndex((section) => section.section_id === source.id);
       const destinationIndex = sourceScreen.sections.findIndex((section) => section.section_id === destinationPanel.dataset.dropPanel);
       if (sourceIndex < 0 || destinationIndex < 0 || sourceIndex === destinationIndex) return;

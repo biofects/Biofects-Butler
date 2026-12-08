@@ -813,3 +813,24 @@ def test_background_selection_survives_reload_without_layout_changes(store_modul
     asyncio.run(restored.async_load())
     assert restored.theme_for_display('echo') == theme
     assert restored.get('default').as_dict() == before
+
+
+def test_draft_publish_conflict_and_restore_leave_display_state_consistent(store_module):
+    async def verify():
+        store = store_module.DashboardProfileStore(SimpleNamespace())
+        await store.async_load()
+        original = dict(store_module.DEFAULT_PROFILE_PAYLOAD, profile_id="test_layout", name="Before")
+        published = await store.async_upsert(original)
+        draft = dict(original, name="After", layout_center=True)
+        await store.async_save_draft(draft)
+        assert next(p for p in store.profiles if p.profile_id == "test_layout").name == "Before"
+        assert store.drafts[0].name == "After"
+        await store.async_upsert(draft, published.as_dict())
+        assert store.drafts == ()
+        assert store.restorable_profile_ids == ["test_layout"]
+        with pytest.raises(store_module.ProfileValidationError, match="changed"):
+            await store.async_upsert(draft, published.as_dict())
+        restored = await store.async_restore("test_layout")
+        assert restored.name == "Before"
+
+    asyncio.run(verify())

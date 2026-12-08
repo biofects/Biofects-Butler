@@ -901,3 +901,92 @@ def test_santa_backgrounds_are_accepted(theme):
     payload = valid_profile()
     payload["theme"] = theme
     assert module.parse_dashboard_profile(payload).theme == theme
+
+
+def test_list_detail_round_trips_and_legacy_visits_supply_server_fields():
+    profiles = importlib.import_module("custom_components.biofects_butler.profiles")
+    payload = valid_profile()
+    section = payload["screens"][0]["sections"][0]
+    section.update(type="list_detail", list_detail={
+        "attribute": "notices", "title": "name", "detail": "description",
+    })
+    result = profiles.parse_dashboard_profile(payload).as_dict()["screens"][0]["sections"][0]
+    assert result["list_detail"] == section["list_detail"]
+    assert result["bindings"] == section["bindings"]
+
+    section["type"] = "doorbell_visits"
+    del section["list_detail"]
+    result = profiles.parse_dashboard_profile(payload).as_dict()["screens"][0]["sections"][0]
+    assert result["type"] == "doorbell_visits"
+    assert result["list_detail"]["detail"] == "caption"
+    assert result["list_detail"]["api_path"].startswith("/api/")
+
+
+@pytest.mark.parametrize("path", ["https://example.com/api/items", "/api/../auth", "/api//items"])
+def test_list_detail_rejects_nonlocal_api_paths(path):
+    profiles = importlib.import_module("custom_components.biofects_butler.profiles")
+    payload = valid_profile()
+    section = payload["screens"][0]["sections"][0]
+    section.update(type="list_detail", list_detail={"api_path": path})
+    with pytest.raises(profiles.ProfileValidationError, match="local Home Assistant API path"):
+        profiles.parse_dashboard_profile(payload)
+
+
+def test_configured_form_retains_fields_and_action():
+    profiles = load_profiles_module()
+    payload = valid_profile()
+    section = payload["screens"][0]["sections"][0]
+    section.update(
+        type="form",
+        form_fields=[
+            {"key": "summary", "label": "Summary", "kind": "text", "required": True},
+            {"key": "priority", "label": "Priority", "kind": "select",
+             "source": "input_select.priority", "options": ["Normal", "Urgent"]},
+        ],
+        form_success="clear",
+        actions=[{"gesture": "tap", "type": "call_service", "role": "form_submit",
+                  "domain": "script", "service": "save_request", "data": {"title": "{{ summary }}"}}],
+    )
+    encoded = profiles.parse_dashboard_profile(payload).as_dict()["screens"][0]["sections"][0]
+    assert encoded["form_fields"] == section["form_fields"]
+    assert encoded["form_success"] == "clear"
+    assert encoded["actions"] == section["actions"]
+    section["form_fields"][1]["key"] = "summary"
+    with pytest.raises(profiles.ProfileValidationError, match="duplicate"):
+        profiles.parse_dashboard_profile(payload)
+
+
+def test_layout_center_keeps_custom_start_page_and_independent_views():
+    profiles = load_profiles_module()
+    payload = valid_profile()
+    payload.update(layout_center=True, default_screen_id="climate")
+    home, climate = payload["screens"][:2]
+    home["screen_id"] = "overview"
+    climate["views"] = [{
+        "screen_id": "history", "title": "History", "composition": "freeform_grid",
+        "sections": [{"section_id": "chart", "type": "entity_controls", "slot": "panel_1"}],
+    }]
+    profile = profiles.parse_dashboard_profile(payload)
+    assert profile.minimum_renderer_version == 2
+    assert profile.default_screen_id == "climate"
+    assert profile.screens[0].screen_id == "overview"
+    assert profile.as_dict()["screens"][1]["views"] == climate["views"]
+    assert profiles.parse_dashboard_profile(profile.as_dict()) == profile
+
+
+def test_view_navigation_and_responsive_overrides_round_trip():
+    profiles = load_profiles_module()
+    payload = valid_profile()
+    payload["layout_center"] = True
+    page = payload["screens"][0]
+    page["views"] = [{"screen_id": "monitor", "title": "Monitor", "composition": "freeform_grid", "sections": []}]
+    section = page["sections"][0]
+    section["actions"] = [{"gesture": "tap", "type": "navigate", "target_id": "home", "view_id": "monitor",
+                           "source_id": "sensor.kitchen_temperature"}]
+    section["responsive"] = {"phone": {"grid_row": 2}, "tablet": {"grid_column": 3, "row_span": 2}}
+    result = profiles.parse_dashboard_profile(payload).as_dict()["screens"][0]["sections"][0]
+    assert result["actions"] == section["actions"]
+    assert result["responsive"] == section["responsive"]
+    section["actions"][0]["view_id"] = "missing"
+    with pytest.raises(profiles.ProfileValidationError, match="unknown view"):
+        profiles.parse_dashboard_profile(payload)

@@ -220,3 +220,22 @@ test('background and character selections preserve each other', () => {
   const html=prototype._displayAssignments.call(editor,[{display_id:'echo',name:'Echo',model:'Echo',viewport_class:'expanded'}],[{profile_id:'profile',name:'Home'}]);
   assert.ok(html.includes('value="house" selected'));assert.ok(html.includes('value="simpsons_homer" selected'));
 });
+
+
+test('converting any command-center page to the canvas preserves its bindings and actions', () => {
+  for (const screenId of ['home', 'workbench']) {
+    const binding = {kind: 'entity', target_id: 'sensor.workbench'};
+    const action = {gesture: 'tap', type: 'call_service', domain: 'script', service: 'workbench'};
+    const screen = {
+      screen_id: screenId,
+      composition: 'radial_command_overview',
+      sections: [{section_id: 'assistant', slot: 'reactor', type: 'entity_controls', bindings: [binding], actions: [action]}],
+    };
+    prototype._applyComposition.call({_draft: {screens: [screen]}, _convertToCanvas: prototype._convertToCanvas}, 0, 'freeform_grid');
+    assert.equal(screen.composition, 'freeform_grid');
+    assert.equal(screen.sections[0].type, 'assistant');
+    assert.equal(screen.sections[0].slot, 'panel_1');
+    assert.equal(screen.sections[0].bindings[0], binding);
+    assert.equal(screen.sections[0].actions[0], action);
+  }
+});
