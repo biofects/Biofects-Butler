@@ -1,6 +1,7 @@
 {
   "domain": "biofects_butler",
   "name": "Biofects Butler",
+  "after_dependencies": ["lovelace"],
   "codeowners": [
     "@Biofects"
   ],
