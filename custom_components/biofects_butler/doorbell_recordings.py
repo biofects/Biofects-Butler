@@ -1,8 +1,11 @@
 """Authenticated playback for doorbell visits saved in the LLM Vision timeline."""
 
 from asyncio import Lock, create_subprocess_exec, wait_for
-from asyncio.subprocess import DEVNULL, PIPE
+from asyncio.subprocess import DEVNULL
 from datetime import timedelta
+from fractions import Fraction
+import json
+from subprocess import CalledProcessError, TimeoutExpired, check_output
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -13,6 +16,28 @@ from homeassistant.helpers.http import HomeAssistantView
 from homeassistant.util import dt as dt_util
 
 CLIP_LENGTH = 20
+
+
+def _input_timing(path: Path, window_seconds: int) -> tuple[str, ...]:
+    """Regenerate only corrupt recorder timelines using observed frame count."""
+    try:
+        probe = json.loads(check_output(
+            ("ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=r_frame_rate,nb_frames:format=duration",
+             "-of", "json", str(path)),
+            stderr=DEVNULL,
+            timeout=8,
+        ))
+        stream = probe["streams"][0]
+        fps = Fraction(stream["r_frame_rate"])
+        duration = float(probe["format"]["duration"])
+        if 1 <= fps <= 120 and 0.5 <= duration <= 2 * window_seconds:
+            return ()
+        frames = int(stream.get("nb_frames", 0))
+        inferred = round(frames / window_seconds)
+        return ("-r", str(inferred if 1 <= inferred <= 60 else 15))
+    except (CalledProcessError, TimeoutExpired, KeyError, IndexError, ValueError, ZeroDivisionError, OSError):
+        return ()
 
 
 def async_register_doorbell_recordings(hass, cameras, recording_api):
@@ -105,18 +130,21 @@ class DoorbellRecordingView(HomeAssistantView):
         # FFmpeg decodes and encodes in software, independently of the NVR's GPU.
         hass = request.app["hass"]
         directory = await hass.async_add_executor_job(TemporaryDirectory)
+        input_path = Path(directory.name) / "source.mp4"
         output = Path(directory.name) / "clip.mp4"
         try:
             async with self._clip_lock:
+                await hass.async_add_executor_job(input_path.write_bytes, source)
+                timing = await hass.async_add_executor_job(_input_timing, input_path, end - start)
                 process = await create_subprocess_exec(
-                    "ffmpeg", "-v", "error", "-threads", "2", "-i", "pipe:0",
+                    "ffmpeg", "-v", "error", "-threads", "2", *timing, "-i", str(input_path),
                     "-map", "0:v:0", "-vf", "scale=-2:720", "-pix_fmt", "yuv420p",
                     "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2",
                     "-movflags", "+faststart", str(output),
-                    stdin=PIPE, stdout=DEVNULL, stderr=DEVNULL,
+                    stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL,
                 )
                 try:
-                    await wait_for(process.communicate(source), 30)
+                    await wait_for(process.communicate(), 30)
                 except TimeoutError as err:
                     raise web.HTTPGatewayTimeout() from err
                 finally:
