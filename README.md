@@ -96,3 +96,16 @@ In Butler Dashboards → Customize, select a page and use **Selected panel** to 
 Select a card and use **Move card up / down** to change its reading order, or **Move to panel** to relocate it with its actions. **Save changes** applies the selected profile to its assigned displays; changes remain in the editor until saved.
 
 `NODE_PATH=<playwright-install>/node_modules node tools/test-simple-editor.cjs` checks panel selection, positioning, sizes, undo, card ordering, saving, and mobile overflow. Use `BUTLER_BROWSER=webkit` to run the same checks with WebKit when its browser and host libraries are installed.
+
+### Recent visits recordings
+
+Configure the optional Frigate API root in Home Assistant when using the built-in LLM Vision visit recorder. The address must be reachable from Home Assistant. The camera mapping maps Home Assistant camera entities to Frigate camera names.
+
+```yaml
+biofects_butler:
+  doorbell_recording_api: http://frigate:5000/api
+  doorbell_cameras:
+    camera.front_door: front_door
+```
+
+With no recording API configured, the visit list still supplies LLM Vision captions. For other recording sources, a List Detail panel can reference the source's Home Assistant API through its configurable video path. The built-in Frigate adapter converts recordings to H.264 MP4 in software on the Home Assistant host. It does not select hardware or change Frigate's own detection and decoding settings.

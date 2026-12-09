@@ -141,3 +141,17 @@ def test_entry_setup_and_unload_platforms(integration_module) -> None:
         ("setup", ["binary_sensor"]),
         ("unload", ["binary_sensor"]),
     ]
+
+
+def test_configures_a_remote_recording_api(integration_module):
+    assert integration_module._recording_api("https://nvr.example/api/") == "https://nvr.example/api"
+
+
+def test_rejects_recording_api_credentials_and_non_http_urls(integration_module):
+    for url in ("file:///etc/passwd", "http://user:password@nvr.example/api", "https://nvr.example/api?token=x"):
+        try:
+            integration_module._recording_api(url)
+        except integration_module.vol.Invalid:
+            pass
+        else:
+            raise AssertionError("Unexpectedly accepted a recording API URL")

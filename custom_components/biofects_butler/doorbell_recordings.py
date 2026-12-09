@@ -3,6 +3,8 @@
 from asyncio import Lock, create_subprocess_exec, wait_for
 from asyncio.subprocess import DEVNULL, PIPE
 from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from aiohttp import ClientError, ClientTimeout, web
 from homeassistant.auth.permissions.const import POLICY_READ
@@ -10,14 +12,14 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.http import HomeAssistantView
 from homeassistant.util import dt as dt_util
 
-FRIGATE_API = "http://127.0.0.1:15000/api"
 CLIP_LENGTH = 20
 
 
-def async_register_doorbell_recordings(hass, cameras):
+def async_register_doorbell_recordings(hass, cameras, recording_api):
     """Register endpoints when the installation has configured doorbell cameras."""
     hass.http.register_view(DoorbellVisitsView(cameras))
-    hass.http.register_view(DoorbellRecordingView(cameras))
+    if recording_api:
+        hass.http.register_view(DoorbellRecordingView(cameras, recording_api))
 
 
 async def _visits(request, cameras):
@@ -67,8 +69,9 @@ class DoorbellRecordingView(HomeAssistantView):
     url = "/api/biofects_butler/doorbell_visits/{visit_id}/video"
     name = "api:biofects_butler:doorbell_recording"
 
-    def __init__(self, cameras):
+    def __init__(self, cameras, recording_api):
         self.cameras = cameras
+        self.recording_api = recording_api
         self._clip_lock = Lock()
 
     async def get(self, request, visit_id):
@@ -84,7 +87,7 @@ class DoorbellRecordingView(HomeAssistantView):
         if end <= start:
             raise web.HTTPNotFound()
         camera = self.cameras[event["camera_name"]]
-        url = f"{FRIGATE_API}/{camera}/start/{start}/end/{end}/clip.mp4"
+        url = f"{self.recording_api}/{camera}/start/{start}/end/{end}/clip.mp4"
         session = async_get_clientsession(request.app["hass"])
         try:
             async with self._clip_lock, session.get(
@@ -98,24 +101,35 @@ class DoorbellRecordingView(HomeAssistantView):
         except (ClientError, TimeoutError) as err:
             raise web.HTTPBadGateway() from err
 
-        # The cameras record in HEVC; H.264 also plays in browsers without HEVC support.
-        process = await create_subprocess_exec(
-            "ffmpeg", "-v", "error", "-threads", "2", "-i", "pipe:0",
-            "-map", "0:v:0", "-vf", "scale=-2:720", "-pix_fmt", "yuv420p",
-            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2",
-            "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1",
-            stdin=PIPE, stdout=PIPE, stderr=DEVNULL,
-        )
+        # Write a conventional MP4 for clients that do not handle fragmented MP4.
+        # FFmpeg decodes and encodes in software, independently of the NVR's GPU.
+        hass = request.app["hass"]
+        directory = await hass.async_add_executor_job(TemporaryDirectory)
+        output = Path(directory.name) / "clip.mp4"
         try:
-            clip, _ = await wait_for(process.communicate(source), 30)
-        except TimeoutError as err:
-            raise web.HTTPGatewayTimeout() from err
+            async with self._clip_lock:
+                process = await create_subprocess_exec(
+                    "ffmpeg", "-v", "error", "-threads", "2", "-i", "pipe:0",
+                    "-map", "0:v:0", "-vf", "scale=-2:720", "-pix_fmt", "yuv420p",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2",
+                    "-movflags", "+faststart", str(output),
+                    stdin=PIPE, stdout=DEVNULL, stderr=DEVNULL,
+                )
+                try:
+                    await wait_for(process.communicate(source), 30)
+                except TimeoutError as err:
+                    raise web.HTTPGatewayTimeout() from err
+                finally:
+                    if process.returncode is None:
+                        process.kill()
+                        await process.wait()
+            if process.returncode != 0:
+                raise web.HTTPBadGateway()
+            clip = await hass.async_add_executor_job(output.read_bytes)
+            if not clip:
+                raise web.HTTPBadGateway()
         finally:
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
-        if process.returncode != 0 or not clip:
-            raise web.HTTPBadGateway()
+            await hass.async_add_executor_job(directory.cleanup)
         return web.Response(
             body=clip,
             content_type="video/mp4",
