@@ -592,8 +592,8 @@ class EditView(llm.Tool):
 class EditFormField(LayoutTool):
     name = "edit_dashboard_form_field"
     description = (
-        "Add, update, remove, or reorder a field in a calendar form. For generic form panels, add a "
-        "Home Assistant input helper using source; the generic renderer displays helper-backed fields."
+        "Add, update, remove, or reorder typed fields in form and calendar_form panels. "
+        "For a helper-backed form, supply a helper entity ID as key and leave kind unset."
     )
     parameters = probatio.Schema({
         vol.Required("operation"): vol.In(["add", "update", "remove"]),
@@ -615,18 +615,19 @@ class EditFormField(LayoutTool):
         panel = selected_panel(page, section_id)
         if panel["type"] not in {"calendar_form", "form"}:
             raise ProfileValidationError("Select a form or calendar_form panel")
-        if panel["type"] == "form":
-            source = settings.get("source") or key
-            if not source.startswith(("input_", "number.", "select.", "switch.")):
-                raise ProfileValidationError("A generic form field needs a Home Assistant helper entity ID as source")
+        if panel["type"] == "form" and "." in key and "kind" not in settings:
+            if panel.get("form_fields"):
+                raise ProfileValidationError("This panel uses typed fields. Use a field key and set source to the helper entity.")
+            if not key.startswith(("input_", "number.", "select.", "switch.")):
+                raise ProfileValidationError("A helper-backed form field needs a Home Assistant helper entity ID as key")
             card = EditCard(self.request)
-            return card.edit_page(hass, operation, section_id, source, position=position,
+            return card.edit_page(hass, operation, section_id, key, position=position,
                                   **({"name": settings["label"]} if "label" in settings else {}))
         fields = panel.setdefault("form_fields", [])
         field = next((item for item in fields if item["key"] == key), None)
         if operation == "add":
             if field is not None or not {"kind", "label"} <= settings.keys():
-                raise ProfileValidationError("A new calendar field needs a unique key, label, and kind")
+                raise ProfileValidationError("A new form field needs a unique key, label, and kind")
             field = {"key": key}
             fields.append(field)
         elif field is None:
@@ -695,8 +696,8 @@ class EditAction(LayoutTool):
         ):
             raise ProfileValidationError("A form submission requires a form panel and call_service action")
         if service_field_map is not None:
-            if panel["type"] != "calendar_form":
-                raise ProfileValidationError("Form field placeholders are supported by calendar form panels; generic forms use helper entities")
+            if panel["type"] not in {"form", "calendar_form"}:
+                raise ProfileValidationError("Form field placeholders require a form panel")
             field_keys = {item["key"] for item in panel.get("form_fields", [])}
             data = {}
             for mapping in service_field_map:
@@ -749,7 +750,7 @@ class ReadDesignCatalog(llm.Tool):
                 "recipe_browser": "Uses the connected recipe source.",
             },
             "form_behavior": {
-                "form": "Renders Home Assistant helpers supplied as entity bindings. Use a configured submit action.",
+                "form": "Renders typed form_fields when present. With no typed fields it renders bound Home Assistant helpers.",
                 "calendar_form": "Renders typed form_fields. Use role form_submit with calendar.create_event and the calendar entity.",
                 "event_fields": ["event_title", "event_description", "event_all_day", "event_all_day_date", "event_start", "event_end"],
             },
