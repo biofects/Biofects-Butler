@@ -1,3 +1,5 @@
+import "./biofects-butler-designer.js?v=2";
+
 // Same placement rules as Android DashboardGrid: pinned panels reserve cells before automatic ones.
 function transferCanvasBinding(editor, from, to, bindingIndex, before = null, copy = false) {
   const binding = from?.bindings?.[bindingIndex];
@@ -185,15 +187,6 @@ class BiofectsButlerPanel extends HTMLElement {
         this._activeScreenId = this._draft?.default_screen_id || this._draft?.screens[0]?.screen_id || null;
       }
       this._message = "";
-      if (!this._checkedDraftLink) {
-        this._checkedDraftLink = true;
-        const params = new URLSearchParams(window.location.search);
-        const draft = this._draftLibrary?.drafts?.find((item) => item.profile_id === params.get("draft"));
-        if (draft) {
-          this._activeWorkspace = "screens";
-          this._openDraft(draft.profile_id, params.get("page"));
-        }
-      }
     } catch (error) {
       this._message = error?.message || "Unable to load Butler profiles.";
     } finally {
@@ -213,8 +206,13 @@ class BiofectsButlerPanel extends HTMLElement {
       `<button class="profile-choice ${profile.profile_id === this._selectedId ? "selected" : ""}" data-action="select-profile-button" data-profile-id="${escapeHtml(profile.profile_id)}"><ha-icon icon="${profile.profile_id === this._selectedId ? "mdi:radiobox-marked" : "mdi:radiobox-blank"}"></ha-icon><span>${escapeHtml(profile.name)}</span></button>`,
     ).join("");
 
+    const workspace = this._workspaceEditor({ profiles, displays, dashboards, profileButtons });
     this.shadowRoot.innerHTML = `
       <style>${this._styles()}
+      .designer-workspace{display:grid;grid-template-columns:minmax(0,1fr) clamp(260px,24%,340px);gap:16px;align-items:start}
+      .designer-canvas{min-width:0;container-type:inline-size}
+      .designer-chat{min-width:0;position:sticky;top:12px}
+      @container(max-width:1050px){.designer-workspace{grid-template-columns:minmax(0,1fr)}.designer-chat{position:static}}
       .display-editor-context{display:flex;gap:20px;align-items:center;border:1px solid var(--line);padding:14px;margin-bottom:16px;background:#0a1d29}.display-editor-context>label{min-width:230px;margin:0}.display-editor-context>div{display:flex;flex-direction:column;gap:7px}.display-editor-context small{line-height:1.5}.shared-profile-note{color:#e6c986}.preview-content-list{display:flex;flex-direction:column;gap:7px;width:100%;overflow:hidden}.preview-content-card{display:flex;align-items:center;gap:6px;padding:8px;border:1px solid #48778b;border-radius:10px;background:#192e40}.preview-content-card>span{display:flex;flex-direction:column;gap:4px;min-width:0}.preview-content-card b{font-size:10px;font-weight:600}.preview-content-card small{font-size:9px}.preview-content-card ha-icon,.preview-command ha-icon{--mdc-icon-size:18px;flex-shrink:0}.preview-command{display:flex;align-items:center;gap:7px;padding:9px;border:1px solid #6e9cad;border-radius:12px}.preview-panel-title{font-size:11px;font-weight:600;align-self:start}.preview-robot-art{height:80%;width:100%;max-height:290px}.preview-reactor-art{font-size:65px!important;color:#78edff;align-self:center}.layout-preview .preview-stage.arrangement-companion{height:auto;min-height:340px;aspect-ratio:16/10;background:linear-gradient(120deg,#111e30,#263f53,#171a31)}.arrangement-companion .preview-slot{justify-content:start;border-radius:14px;gap:10px;overflow:hidden;background:#172638;padding:10px}.arrangement-companion .slot-reactor{border-color:transparent;background:transparent;align-items:center}.arrangement-companion .preview-navigation{grid-area:navigation;display:flex;gap:10px;align-items:center;overflow:hidden;border-top:1px solid #48778b;font-size:8px}.preview-caption{display:block;margin-top:10px;line-height:1.5}@container(max-width:700px){.display-editor-context{flex-direction:column;align-items:stretch}.display-editor-context>label{min-width:0}.preview-content-card{padding:4px}.preview-content-card b{font-size:8px}}
 
       .preview-stage.radial_command_overview.arrangement-companion{grid-template-columns:32fr 32fr 36fr;grid-template-rows:1fr 1fr 32px;grid-template-areas:"overview media reactor" "overview events reactor" "navigation navigation navigation"}
@@ -238,11 +236,19 @@ class BiofectsButlerPanel extends HTMLElement {
         </nav>
         ${this._draft ? `<div class="profile-context"><div class="profile-context-picker"><label>EDITING PROFILE</label><div class="profile-context-choices">${profileButtons}</div></div><span>${escapeHtml(this._draft.screens.length)} screens</span><button class="primary" data-action="save" ${this._saving ? "disabled" : ""}>${this._saving ? "Publishing…" : "Publish"}</button><button data-action="save-draft" ${this._saving ? "disabled" : ""}>Save draft</button></div>` : ""}
         <section class="task-workspace">
-          ${this._workspaceEditor({ profiles, displays, dashboards, profileButtons })}
+          ${this._activeWorkspace === "screens" && this._draft
+            ? `<div class="designer-workspace"><div class="designer-canvas">${workspace}</div><aside class="designer-chat" aria-label="Dashboard design chat"></aside></div>`
+            : workspace}
         </section>
         <input id="import-file" type="file" accept="application/json" hidden>
       </main>
       <datalist id="mdi-icon-options">${this._mdiIcons.map((icon) => `<option value="${escapeHtml(icon)}"></option>`).join("")}</datalist>`;
+    const chat = this.shadowRoot.querySelector(".designer-chat");
+    if (chat) {
+      this._designChat ||= document.createElement("biofects-butler-designer");
+      this._designChat.editor = this;
+      chat.append(this._designChat);
+    }
     this.shadowRoot.querySelector(".canvas-options")?.addEventListener("toggle", (event) => { this._canvasOptionsOpen = event.target.open; });
     this.shadowRoot.querySelector(".visual-advanced")?.addEventListener("toggle", (event) => { this._panelAdvancedOpen = event.target.open; });
     const visitBoard = this.shadowRoot.querySelector("butler-doorbell-visits");
@@ -384,6 +390,17 @@ class BiofectsButlerPanel extends HTMLElement {
         ${profile.screens.map((screen) => `<button class="screen-tab ${screen.screen_id === activeScreen.screen_id ? "selected" : ""}" data-action="select-screen" data-screen-id="${escapeHtml(screen.screen_id)}">${escapeHtml(screen.title)}</button>`).join("")}
       </aside><div class="screens"><div class="button-row" aria-label="Views">${viewButtons}<button data-action="add-page-view">Add view</button>${activeLayout !== activeScreen ? '<button data-action="remove-page-view">Remove view</button>' : ""}</div>${this._screenEditor(activeLayout, pageIndex, activeScreen)}</div></div>
       ${this._renderEditorDialog()}`;
+  }
+
+  _applyDesignDraft(result, original, pageId) {
+    const newPage = result.screens.find((page) => !original.screens.some((old) => old.screen_id === page.screen_id));
+    this._draft = result;
+    this._activeScreenId = newPage?.screen_id || pageId;
+    this._activeViewId = null;
+    this._activeSectionSlot = null;
+    this._canvasCard = null;
+    this._message = "AI draft ready to review. Save or publish from the designer.";
+    this._render();
   }
 
   _conversationBackends() {
@@ -2016,14 +2033,14 @@ class BiofectsButlerPanel extends HTMLElement {
     }
   }
 
-  _openDraft(profileId, pageId) {
+  _openDraft(profileId) {
     const draft = this._draftLibrary?.drafts?.find((item) => item.profile_id === profileId);
     if (!draft) return;
     const current = this._snapshot.profiles.find((item) => item.profile_id === profileId);
     this._draft = clone(draft);
     this._selectedId = current?.profile_id || null;
     this._loadedProfile = current ? clone(current) : null;
-    this._activeScreenId = draft.screens.some((page) => page.screen_id === pageId) ? pageId : draft.default_screen_id;
+    this._activeScreenId = draft.default_screen_id;
     this._activeViewId = null;
     this._activeSectionSlot = null;
     this._message = "Editing saved draft.";

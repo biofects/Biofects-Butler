@@ -9,7 +9,7 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.core import HomeAssistant
 
 PANEL_URL_PATH = "biofects-butler"
-PANEL_MODULE_URL = "/biofects_butler_static/biofects-butler-panel.js?v=101"
+PANEL_MODULE_URL = "/biofects_butler_static/biofects-butler-panel.js?v=102"
 PANEL_ELEMENT = "biofects-butler-panel"
 
 
@@ -26,15 +26,5 @@ async def async_register_frontend(hass: HomeAssistant) -> None:
         sidebar_title="Butler Dashboards",
         sidebar_icon="mdi:monitor-dashboard",
         module_url=PANEL_MODULE_URL,
-        require_admin=True,
-    )
-
-    await panel_custom.async_register_panel(
-        hass,
-        frontend_url_path="biofects-butler-designer",
-        webcomponent_name="biofects-butler-designer",
-        sidebar_title="Butler Design AI",
-        sidebar_icon="mdi:creation",
-        module_url="/biofects_butler_static/biofects-butler-designer.js?v=1",
         require_admin=True,
     )

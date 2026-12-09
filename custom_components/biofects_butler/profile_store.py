@@ -294,19 +294,10 @@ class DashboardProfileStore:
         display = self._displays.get(display_id)
         return profile if display is None or display.renderer_schema_version >= profile.minimum_renderer_version else fallback
 
-    async def async_save_draft(
-        self, payload: Mapping[str, Any], expected_draft: Mapping[str, Any] | None = None,
-        expected_published: Mapping[str, Any] | None = None,
-    ) -> DashboardProfile:
+    async def async_save_draft(self, payload: Mapping[str, Any]) -> DashboardProfile:
         """Save a profile without changing what displays render."""
         profile = parse_dashboard_profile(payload)
         async with self._mutation_lock:
-            if expected_published is not None:
-                published = self._profiles.get(profile.profile_id)
-                draft = self._drafts.get(profile.profile_id)
-                if (published is None or published.as_dict() != expected_published
-                        or (draft.as_dict() if draft else None) != expected_draft):
-                    raise ProfileValidationError("The dashboard or saved draft changed. Reload and try again.")
             drafts = {**self._drafts, profile.profile_id: profile}
             await self._async_save_snapshot(
                 self._profiles, self._displays, self._assignments, self._display_themes, drafts=drafts,

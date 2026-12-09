@@ -273,8 +273,6 @@ def websocket_get_profile_drafts(
 @websocket_api.websocket_command({
     vol.Required("type"): "biofects_butler/save_profile_draft",
     vol.Required("profile"): dict,
-    vol.Optional("expected_draft"): vol.Any(dict, None),
-    vol.Optional("expected_published"): dict,
 })
 @websocket_api.async_response
 async def websocket_save_profile_draft(
@@ -283,13 +281,7 @@ async def websocket_save_profile_draft(
     if not _editor_allowed(connection, msg):
         return
     try:
-        store = _profile_store(hass)
-        if "expected_published" in msg:
-            profile = await store.async_save_draft(
-                msg["profile"], msg.get("expected_draft"), msg["expected_published"],
-            )
-        else:
-            profile = await store.async_save_draft(msg["profile"])
+        profile = await _profile_store(hass).async_save_draft(msg["profile"])
     except ProfileValidationError as error:
         _send_profile_error(connection, msg, error)
         return
