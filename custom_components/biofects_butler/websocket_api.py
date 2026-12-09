@@ -292,6 +292,14 @@ async def websocket_design_dashboard(hass, connection, msg):
         return
     finally:
         active.pop(context.id, None)
+    if request.dashboard_import is not None:
+        connection.send_result(msg["id"], {
+            "message": "The Home Assistant dashboard is ready to import.",
+            "dashboard_import": request.dashboard_import,
+            "conversation_id": result.conversation_id,
+            "profile": None,
+        })
+        return
     response = result.response.as_dict()
     if response["response_type"] == "error":
         connection.send_error(msg["id"], "design_failed", "The Home Assistant design agent returned an error")

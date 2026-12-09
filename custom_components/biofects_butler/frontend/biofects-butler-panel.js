@@ -1,4 +1,4 @@
-import "./biofects-butler-designer.js?v=3";
+import "./biofects-butler-designer.js?v=5";
 
 // Same placement rules as Android DashboardGrid: pinned panels reserve cells before automatic ones.
 function transferCanvasBinding(editor, from, to, bindingIndex, before = null, copy = false) {
@@ -2542,18 +2542,23 @@ class BiofectsButlerPanel extends HTMLElement {
     }
   }
 
-  async _importLovelace() {
-    const path = this._lovelaceDashboardPath || this.shadowRoot.querySelector("#lovelace-dashboard")?.value;
-    if (!path) return;
+  async _importLovelace(sourcePath, expectedDraft) {
+    const path = sourcePath || this._lovelaceDashboardPath || this.shadowRoot.querySelector("#lovelace-dashboard")?.value;
+    if (!path) return false;
     this._message = "Reading Home Assistant dashboard...";
     this._render();
     try {
       const config = await this._readLovelaceConfig(path);
+      if (expectedDraft !== undefined && JSON.stringify(this._draft) !== expectedDraft) {
+        throw new Error("The editor changed while reading the source dashboard. Try the import again.");
+      }
       const panel = this._hass.panels?.[path];
       const usedScreenIds = new Set();
       const screens = (config.views || []).slice(0, 20).map((view, index) => {
-        let screenId = index === 0 ? "home" : slug(view.path || view.title || `screen_${index + 1}`) || `screen_${index + 1}`;
-        while (usedScreenIds.has(screenId)) screenId = `${screenId}_${index + 1}`;
+        const baseId = index === 0 ? "home" : slug(view.path || view.title || `screen_${index + 1}`) || `screen_${index + 1}`;
+        let screenId = baseId;
+        let suffix = 2;
+        while (usedScreenIds.has(screenId)) screenId = `${baseId}_${suffix++}`;
         usedScreenIds.add(screenId);
         return this._screenFromLovelaceView(view, screenId, index === 0);
       });
@@ -2575,14 +2580,22 @@ class BiofectsButlerPanel extends HTMLElement {
       });
       this._ensureHomeSidebarBlueprint(this._draft.screens[0]);
       this._selectedId = null;
+      this._loadedProfile = null;
+      this._activeScreenId = screens[0].screen_id;
+      this._activeViewId = null;
+      this._activeSectionSlot = null;
+      this._canvasCard = null;
       this._activeWorkspace = "screens";
       const mappedEntities = screens.reduce((total, screen) => total + screen.sections.reduce((screenTotal, section) => screenTotal + section.bindings.length, 0), 0);
       const emptyViews = screens.filter((screen) => screen.sections.every((section) => section.bindings.length === 0)).length;
       this._message = `Created an unsaved draft from ${dashboardName}: ${mappedEntities} entities mapped${emptyViews ? `, ${emptyViews} view${emptyViews === 1 ? "" : "s"} need manual bindings` : ""}. Review actions, then save.`;
+      return true;
     } catch (error) {
       this._message = error?.message || "Home Assistant dashboard could not be imported.";
+      return false;
+    } finally {
+      this._render();
     }
-    this._render();
   }
 
   async _readLovelaceConfig(path) {

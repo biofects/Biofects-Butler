@@ -36,6 +36,7 @@ class DesignRequest:
     changed: bool = False
     searched: bool = False
     view_id: str | None = None
+    dashboard_import: dict[str, str] | None = None
 
 
 def apply_page(request: DesignRequest, text: str, known_entities: set[str]) -> dict:
@@ -309,6 +310,8 @@ class LayoutTool(llm.Tool):
         self.request = request
 
     async def async_call(self, hass, tool_input, llm_context):
+        if self.request.dashboard_import is not None:
+            return {"error": "Review the new imported draft before editing it."}
         try:
             page = self.edit_page(hass, **tool_input.tool_args)
             old_ids = {item["screen_id"] for item in self.request.profile["screens"]}
@@ -548,6 +551,8 @@ class EditView(llm.Tool):
         self.request = request
 
     async def async_call(self, hass, tool_input, llm_context):
+        if self.request.dashboard_import is not None:
+            return {"error": "Review the new imported draft before editing it."}
         args = tool_input.tool_args
         profile = deepcopy(self.request.profile)
         page = next((page for page in profile["screens"] if page["screen_id"] == self.request.page_id), None)
@@ -1079,6 +1084,8 @@ class WritePage(llm.Tool):
         self.request = request
 
     async def async_call(self, hass, tool_input, llm_context):
+        if self.request.dashboard_import is not None:
+            return {"error": "Review the new imported draft before editing it."}
         if self.request.changed:
             return {"error": "A page was already proposed. The user can review it in the editor."}
         known = {entity_id for entity_id in hass.states.async_entity_ids()
@@ -1115,6 +1122,104 @@ class WritePage(llm.Tool):
         return {"result": "The draft page is ready to preview."}
 
 
+def source_dashboards(hass):
+    """Return the same Lovelace dashboard paths accepted by Home Assistant."""
+    from homeassistant.components.lovelace import LOVELACE_DATA
+
+    data = hass.data.get(LOVELACE_DATA)
+    if data is None:
+        return {}
+    candidates = {}
+    for key, dashboard in data.dashboards.items():
+        path = key or "lovelace"
+        if key is None and path in data.dashboards:
+            continue
+        config = dashboard.config or {}
+        candidates[path] = (config.get("title") or ("Overview" if path == "lovelace" else path), dashboard)
+    return candidates
+
+
+class FindSourceDashboards(llm.Tool):
+    name = "find_home_assistant_dashboards"
+    integration = "biofects_butler"
+    description = (
+        "List or inspect Home Assistant Lovelace dashboards and their views. For questions such as what views "
+        "are in My Dashboard, pass its name or path as query. This tool is read-only."
+    )
+    annotations = llm.ToolAnnotations(read_only=True, destructive=False, idempotent=True, open_world=False)
+    parameters = probatio.Schema({
+        vol.Optional("query"): vol.All(str, vol.Length(max=120)),
+        vol.Optional("path"): vol.All(str, vol.Length(max=120)),
+    })
+
+    def __init__(self, request: DesignRequest):
+        self.request = request
+
+    async def async_call(self, hass, tool_input, llm_context):
+        from homeassistant.exceptions import HomeAssistantError
+
+        args = tool_input.tool_args
+        sources = source_dashboards(hass)
+        self.request.searched = True
+        query = args.get("query", "").strip().casefold().strip("/")
+        found = [{"path": path, "title": title} for path, (title, _) in sorted(sources.items())
+                 if query in f"{path} {title}".casefold()]
+        path = args.get("path", "").strip().strip("/")
+        if not path and query and len(found) == 1:
+            path = found[0]["path"]
+        if path:
+            if path not in sources:
+                return {"error": "Unknown dashboard path. Search by title first."}
+            title, dashboard = sources[path]
+            try:
+                config = await dashboard.async_load(False)
+            except HomeAssistantError as error:
+                return {"error": str(error)}
+            views = config.get("views", [])
+            return {"path": path, "title": title, "view_count": len(views), "views": [
+                {"title": view.get("title"), "path": view.get("path"),
+                 "top_level_cards": len(view.get("cards", [])), "sections": len(view.get("sections", []))}
+                for view in views[:20] if isinstance(view, dict)
+            ]}
+        return {"dashboards": found[:35], "more": len(found) > 35}
+
+
+class ImportSourceDashboard(llm.Tool):
+    name = "import_home_assistant_dashboard"
+    integration = "biofects_butler"
+    description = (
+        "Convert an existing Lovelace dashboard into a new Butler draft. Pass its exact URL path "
+        "or title from find_home_assistant_dashboards. Use this only when the user requests conversion, "
+        "not for a request to simply inspect or list dashboards."
+    )
+    parameters = probatio.Schema({vol.Required("dashboard"): vol.All(str, vol.Length(min=1, max=120))})
+
+    def __init__(self, request: DesignRequest):
+        self.request = request
+
+    async def async_call(self, hass, tool_input, llm_context):
+        from homeassistant.exceptions import HomeAssistantError
+
+        if self.request.changed or self.request.dashboard_import is not None:
+            return {"error": "Finish reviewing the existing draft change before importing a dashboard."}
+        source = tool_input.tool_args["dashboard"].strip().strip("/").casefold()
+        sources = source_dashboards(hass)
+        matches = [path for path, (title, _) in sources.items() if source in {path.casefold(), title.casefold()}]
+        if len(matches) != 1:
+            return {"error": "Choose one exact dashboard path from find_home_assistant_dashboards."}
+        path = matches[0]
+        title, dashboard = sources[path]
+        try:
+            config = await dashboard.async_load(False)
+        except HomeAssistantError as error:
+            return {"error": str(error)}
+        if not config.get("views"):
+            return {"error": "This dashboard has no views to import."}
+        self.request.dashboard_import = {"path": path, "title": title}
+        return {"result": "Source validated. The editor will open a new Butler draft using the existing importer.",
+                "path": path, "title": title, "view_count": len(config["views"])}
+
+
 class DashboardDesignAPI(llm.API):
     async def async_get_api_instance(self, llm_context):
         context = llm_context.context
@@ -1123,6 +1228,10 @@ class DashboardDesignAPI(llm.API):
             return llm.APIInstance(self, "Dashboard design tools are available in the Butler editor.", llm_context, [])
         instructions = (
             "You edit the current Butler editor draft. Complete requested changes by calling a tool now. "
+            "Questions about which dashboards or views exist are read-only: call find_home_assistant_dashboards, "
+            "return the discovered views, and do not import. Only when the user requests conversion or import, "
+            "find the source and call import_home_assistant_dashboard to offer a separate Butler draft. "
+            "If several source titles match, ask the user to choose. "
             "Keep existing panels unless explicitly asked to remove them. Butler's avatar, Optimus, or character "
             "means the native assistant panel. It is not an entity or image. "
             "For a group of entity controls beside an avatar or another panel, call build_dashboard_controls_panel "
@@ -1162,7 +1271,8 @@ class DashboardDesignAPI(llm.API):
                                [ExpandControlsPanel(request), BuildControlsPanel(request), FindEntities(request),
                                 ReadPage(request), EditPage(request), EditPanel(request), EditCard(request), EditView(request),
                                 EditFormField(request), EditAction(request), ReadDesignCatalog(request),
-                                FindHomeAssistantActions(request), ReadHomeAssistantCatalog(request), WritePage(request)])
+                                FindHomeAssistantActions(request), ReadHomeAssistantCatalog(request), FindSourceDashboards(request),
+                                ImportSourceDashboard(request), WritePage(request)])
 
 
 def design_agents(hass, user) -> list[dict]:

@@ -23,6 +23,7 @@ class ButlerDesigner extends HTMLElement {
     });
     this.shadowRoot.addEventListener("click", ({target}) => {
       if (target.dataset.action === "load") this.load();
+      if (target.dataset.action === "import") this.importDashboard();
     });
   }
 
@@ -44,6 +45,7 @@ class ButlerDesigner extends HTMLElement {
 
   resetConversation() {
     this.messages = [];
+    this.pendingImport = null;
     this.conversationId = null;
     this.error = "";
   }
@@ -89,6 +91,12 @@ class ButlerDesigner extends HTMLElement {
         this.prompt = prompt;
         return;
       }
+      if (result.dashboard_import) {
+        this.pendingImport = result.dashboard_import;
+        this.messages.push({role: "Butler Design AI", text: result.message});
+        return;
+      }
+      this.pendingImport = null;
       this.conversationId = result.conversation_id;
       this.messages.push({role: "Butler Design AI", text: result.message});
       if (result.profile) {
@@ -107,6 +115,25 @@ class ButlerDesigner extends HTMLElement {
       this.busy = false;
       this.render();
       this.shadowRoot.querySelector("textarea")?.focus({preventScroll: true});
+    }
+  }
+
+  async importDashboard() {
+    if (!this.pendingImport || this.busy) return;
+    const editor = this.editor;
+    const profile = JSON.stringify(editor._draft);
+    const savedDraft = editor._draftLibrary?.drafts?.find((item) => item.profile_id === editor._draft.profile_id);
+    const alreadySaved = [editor._loadedProfile, savedDraft].some((item) => item && JSON.stringify(item) === profile);
+    if (!alreadySaved && !window.confirm("Open the imported dashboard and discard unsaved changes to this Butler draft?")) return;
+    this.busy = true;
+    this.error = "";
+    this.render();
+    try {
+      const imported = await editor._importLovelace(this.pendingImport.path, profile);
+      if (!imported) this.error = editor._message;
+    } finally {
+      this.busy = false;
+      this.render();
     }
   }
 
@@ -136,6 +163,7 @@ class ButlerDesigner extends HTMLElement {
           <div class="chat" role="log" aria-label="Design conversation">${this.messages.length ? this.messages.map(({role, text}) =>
             `<article class="${role === "You" ? "user" : ""}"><strong>${role}</strong><p>${escapeHtml(text)}</p></article>`).join("")
             : '<p class="empty">Ask for a layout or changes to the current page draft.</p>'}</div>
+          ${this.pendingImport ? `<button type="button" data-action="import" ${disabled}>Import ${escapeHtml(this.pendingImport.title)} as draft</button>` : ""}
           <form><label>Message<textarea name="prompt" rows="3" maxlength="4000" required ${disabled} placeholder="Move the forecast above the temperature cards.">${escapeHtml(this.prompt)}</textarea></label>
             <button type="submit" ${disabled}>Send</button>
           </form>` : this.loading ? "" : `<p>Configure a conversation agent with Butler Dashboard Design as its only tool set.</p><button data-action="load">Reload agents</button>`}
