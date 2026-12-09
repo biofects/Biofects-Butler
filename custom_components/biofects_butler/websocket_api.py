@@ -215,7 +215,7 @@ async def websocket_design_dashboard(hass, connection, msg):
     from asyncio import timeout
     from homeassistant.components.conversation import async_converse
     from homeassistant.core import Context
-    from .dashboard_ai import REQUESTS, DesignRequest, avatar_only_draft, design_agents
+    from .dashboard_ai import REQUESTS, DesignRequest, add_avatar_draft, avatar_only_draft, design_agents
     from .profiles import parse_dashboard_profile
 
     agent = msg["agent_id"]
@@ -234,8 +234,13 @@ async def websocket_design_dashboard(hass, connection, msg):
         return
     try:
         avatar_profile = avatar_only_draft(request, msg["prompt"])
+        added_avatar = add_avatar_draft(request, msg["prompt"]) if avatar_profile is None else None
     except ProfileValidationError as error:
         _send_profile_error(connection, msg, error)
+        return
+    if added_avatar is not None:
+        profile, message = added_avatar
+        connection.send_result(msg["id"], {"message": message, "conversation_id": None, "profile": profile})
         return
     if avatar_profile is not None:
         message = (

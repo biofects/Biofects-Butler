@@ -112,6 +112,37 @@ def avatar_only_draft(request: DesignRequest, prompt: str) -> dict | None:
     return apply_page(request, json.dumps(page), set())
 
 
+ADD_AVATAR_REQUEST = re.compile(
+    r"(?:please )?(?:add (?:the )?(?:talking avatar|optimus(?: card)?)"
+    r"(?: (?:to (?:this|the selected) page|as well|too))?"
+    r"|should (?:it|this page) (?:not )?have (?:the )?(?:talking avatar|optimus(?: card)?) as well)[.!?]?",
+    re.IGNORECASE,
+)
+
+
+def add_avatar_draft(request: DesignRequest, prompt: str) -> tuple[dict | None, str] | None:
+    """Add the display's avatar to the selected page while preserving its panels."""
+    if request.mode != "edit" or not ADD_AVATAR_REQUEST.fullmatch(prompt):
+        return None
+    page = next((page for page in request.profile["screens"] if page["screen_id"] == request.page_id), None)
+    if page is None:
+        raise ProfileValidationError("The selected page no longer exists")
+    sections = page["sections"]
+    if any(section["type"] == "assistant" for section in sections):
+        return None, "This page already has an Assistant panel. It displays the avatar configured for each display."
+    if page["composition"] != "freeform_grid":
+        return None, "Switch this page to Visual designer under Change page layout, then ask me to add the talking avatar."
+    used = {section[key] for section in sections for key in ("slot", "section_id")}
+    slot = "assistant"
+    index = 2
+    while slot in used:
+        slot = f"assistant_{index}"
+        index += 1
+    panel = {"section_id": slot, "type": "assistant", "slot": slot}
+    updated = {**page, "sections": [*sections, panel]}
+    return apply_page(request, json.dumps(updated), set()), "Added the talking avatar to the selected page draft."
+
+
 class FindEntities(llm.Tool):
     name = "find_dashboard_entities"
     description = "Find real Home Assistant entities, scripts, scenes or automations for this draft. Query by entity name or identifier; empty query lists a small set."
@@ -212,7 +243,7 @@ class DashboardDesignAPI(llm.API):
             "For a new page set composition to freeform_grid. Sections require section_id, type, and a unique slot. "
             "Use entity_controls for sensor or control cards, quick_commands for actions, weather for forecasts, "
             "events for calendars, cameras for camera feeds, or heading for text. "
-            "Butler's avatar, character, orb, and reactor use type assistant, which renders the display's configured theme. "
+            "Optimus, the talking avatar, character, orb, and reactor refer to Butler's built-in type assistant, which renders the display's configured theme. "
             "Use image only for explicitly requested static images. "
             'For an avatar-only page use composition full_page, show_header false, and a single section '
             '{"section_id":"avatar","type":"assistant","slot":"full_page"} with no bindings or actions. '
