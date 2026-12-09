@@ -123,9 +123,17 @@ def test_setup_registers_websocket_command(integration_module) -> None:
             "webcomponent_name": "biofects-butler-panel",
             "sidebar_title": "Butler Dashboards",
             "sidebar_icon": "mdi:monitor-dashboard",
-            "module_url": "/biofects_butler_static/biofects-butler-panel.js?v=100",
+            "module_url": "/biofects_butler_static/biofects-butler-panel.js?v=101",
             "require_admin": True,
-        }
+        },
+        {
+            "frontend_url_path": "biofects-butler-designer",
+            "webcomponent_name": "biofects-butler-designer",
+            "sidebar_title": "Butler Design AI",
+            "sidebar_icon": "mdi:creation",
+            "module_url": "/biofects_butler_static/biofects-butler-designer.js?v=1",
+            "require_admin": True,
+        },
     ]
 
 
