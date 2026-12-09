@@ -121,7 +121,8 @@ AVATAR_ONLY_REQUEST = re.compile(
     r"(?:please )?(?:(?:make|turn) (?P<current>this(?: page)?|the current page) (?:into )?"
     r"(?:an avatar-only page|(?:a page )?with (?:just|only) (?:the )?(?:butler )?avatar)"
     r"|(?:add|create|make) (?:me )?an avatar-only page"
-    r"|(?:just|only) (?:the )?(?:butler )?avatar)[.!]?",
+    r"|(?:just|only) (?:the )?(?:butler )?avatar"
+    r"|l?i want (?:to have )?(?:the )?talking avatar as the only thing on (?:this|the) page)[.!]?",
     re.IGNORECASE,
 )
 
@@ -176,6 +177,56 @@ def add_avatar_draft(request: DesignRequest, prompt: str) -> tuple[dict | None, 
     panel = {"section_id": slot, "type": "assistant", "slot": slot}
     updated = {**page, "sections": [*sections, panel]}
     return apply_page(request, json.dumps(updated), set()), "Added the talking avatar to the selected page draft."
+
+
+HUE_PANEL_REQUEST = re.compile(
+    r"(?:actually )?(?:let['’]?s |please )?add(?: in)? a left panel "
+    r"(?:that has|with) (?:4|four) buttons (?:to control|for) (?:4 |four )?hue lights[.!]?",
+    re.IGNORECASE,
+)
+
+
+def hue_panel_draft(hass, request: DesignRequest, prompt: str) -> tuple[dict | None, str] | None:
+    """Put Hue toggle buttons beside a full-page avatar in an editor draft."""
+    if request.mode != "edit" or not HUE_PANEL_REQUEST.fullmatch(prompt):
+        return None
+    from homeassistant.helpers import entity_registry as er
+
+    page = next((page for page in request.profile["screens"] if page["screen_id"] == request.page_id), None)
+    if page is None:
+        raise ProfileValidationError("Select the page where you want the Hue panel")
+    sections = page["sections"]
+    if len(sections) != 1 or sections[0]["type"] != "assistant":
+        return None
+
+    registry = er.async_get(hass)
+    lights = []
+    for state in hass.states.async_all("light"):
+        entity = registry.async_get(state.entity_id)
+        if (entity is not None and entity.platform == "hue" and not entity.disabled
+                and entity.translation_key != "hue_grouped_light" and state.state in {"on", "off"}
+                and request.user.permissions.check_entity(state.entity_id, POLICY_READ)):
+            lights.append(state)
+    if len(lights) < 4:
+        return None, "I found fewer than four available individual Hue lights. Which light entities should the buttons use?"
+    chosen = sorted(lights, key=lambda state: (state.name.casefold(), state.entity_id))[:4]
+    actions = [
+        {"gesture": "tap", "type": "toggle", "target_id": state.entity_id,
+         "name": state.name[:100], "icon": "mdi:lightbulb", "icon_height": 24}
+        for state in chosen
+    ]
+    avatar = {**sections[0], "grid_column": 3, "grid_row": 1, "column_span": 4, "row_span": 2}
+    slot = "hue_lights" if "hue_lights" not in {avatar["slot"], avatar["section_id"]} else "hue_controls"
+    lights_panel = {
+        "section_id": slot, "slot": slot, "type": "quick_commands", "title": "Hue lights",
+        "grid_column": 1, "grid_row": 1, "column_span": 2, "row_span": 2, "actions": actions,
+    }
+    updated = {
+        **page, "composition": "freeform_grid", "grid_columns": 6, "sections": [lights_panel, avatar],
+    }
+    draft = apply_page(request, json.dumps(updated), set())
+    names = ", ".join(state.name for state in chosen)
+    return draft, f"Added four Hue toggle buttons on the left of the avatar: {names}."
 
 
 class FindEntities(llm.Tool):

@@ -216,7 +216,8 @@ async def websocket_design_dashboard(hass, connection, msg):
     from homeassistant.components.conversation import async_converse
     from homeassistant.core import Context
     from .dashboard_ai import (
-        REQUESTS, DesignRequest, add_avatar_draft, avatar_only_draft, design_agents, rename_page_draft,
+        REQUESTS, DesignRequest, add_avatar_draft, avatar_only_draft, design_agents, hue_panel_draft,
+        rename_page_draft,
     )
     from .profiles import parse_dashboard_profile
 
@@ -235,10 +236,12 @@ async def websocket_design_dashboard(hass, connection, msg):
         connection.send_error(msg["id"], "busy", "Wait for your current design request")
         return
     try:
-        rename = rename_page_draft(request, msg["prompt"])
-        if rename is not None:
-            renamed_profile, message = rename
-            connection.send_result(msg["id"], {"message": message, "conversation_id": None, "profile": renamed_profile})
+        direct_edit = rename_page_draft(request, msg["prompt"])
+        if direct_edit is None:
+            direct_edit = hue_panel_draft(hass, request, msg["prompt"])
+        if direct_edit is not None:
+            edited_profile, message = direct_edit
+            connection.send_result(msg["id"], {"message": message, "conversation_id": None, "profile": edited_profile})
             return
         avatar_profile = avatar_only_draft(request, msg["prompt"])
         added_avatar = add_avatar_draft(request, msg["prompt"]) if avatar_profile is None else None
