@@ -76,6 +76,13 @@ def integration_module(monkeypatch: pytest.MonkeyPatch):
 
     storage.Store = Store
     monkeypatch.setitem(sys.modules, "homeassistant.helpers.storage", storage)
+    from homeassistant.helpers import config_validation
+    helpers = sys.modules["homeassistant.helpers"]
+    monkeypatch.setattr(helpers, "llm", SimpleNamespace(async_register_api=lambda hass, api: None), raising=False)
+    design = ModuleType("custom_components.biofects_butler.dashboard_ai")
+    design.API_ID = "butler_dashboard_design"
+    design.DashboardDesignAPI = SimpleNamespace
+    monkeypatch.setitem(sys.modules, design.__name__, design)
     return importlib.import_module("custom_components.biofects_butler")
 
 
@@ -98,6 +105,8 @@ def test_setup_registers_websocket_command(integration_module) -> None:
         "websocket_convert_lovelace_yaml",
         "websocket_save_dashboard_profile",
         "websocket_get_profile_drafts",
+        "websocket_dashboard_design_agents",
+        "websocket_design_dashboard",
         "websocket_save_profile_draft",
         "websocket_restore_profile",
         "websocket_delete_dashboard_profile",
@@ -114,7 +123,7 @@ def test_setup_registers_websocket_command(integration_module) -> None:
             "webcomponent_name": "biofects-butler-panel",
             "sidebar_title": "Butler Dashboards",
             "sidebar_icon": "mdi:monitor-dashboard",
-            "module_url": "/biofects_butler_static/biofects-butler-panel.js?v=99",
+            "module_url": "/biofects_butler_static/biofects-butler-panel.js?v=100",
             "require_admin": True,
         }
     ]

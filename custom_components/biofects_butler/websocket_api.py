@@ -38,6 +38,8 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_convert_lovelace_yaml)
     websocket_api.async_register_command(hass, websocket_save_dashboard_profile)
     websocket_api.async_register_command(hass, websocket_get_profile_drafts)
+    websocket_api.async_register_command(hass, websocket_dashboard_design_agents)
+    websocket_api.async_register_command(hass, websocket_design_dashboard)
     websocket_api.async_register_command(hass, websocket_save_profile_draft)
     websocket_api.async_register_command(hass, websocket_restore_profile)
     websocket_api.async_register_command(hass, websocket_delete_dashboard_profile)
@@ -185,6 +187,73 @@ def _editor_allowed(connection: websocket_api.ActiveConnection, msg: dict[str, A
         return True
     connection.send_error(msg["id"], "unauthorized", "Administrator access is required")
     return False
+
+
+@callback
+@websocket_api.websocket_command({vol.Required("type"): "biofects_butler/dashboard_design_agents"})
+def websocket_dashboard_design_agents(hass, connection, msg):
+    if not _editor_allowed(connection, msg):
+        return
+    from .dashboard_ai import design_agents
+
+    connection.send_result(msg["id"], {"agents": design_agents(hass, connection.user)})
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "biofects_butler/design_dashboard",
+    vol.Required("profile"): dict,
+    vol.Required("page_id"): str,
+    vol.Required("mode"): vol.In(("new", "edit")),
+    vol.Required("agent_id"): str,
+    vol.Required("prompt"): vol.All(str, vol.Strip, vol.Length(min=1, max=4000)),
+    vol.Optional("conversation_id"): vol.All(str, vol.Length(max=100)),
+})
+@websocket_api.async_response
+async def websocket_design_dashboard(hass, connection, msg):
+    if not _editor_allowed(connection, msg):
+        return
+    from asyncio import timeout
+    from homeassistant.components.conversation import async_converse
+    from homeassistant.core import Context
+    from .dashboard_ai import REQUESTS, DesignRequest, design_agents
+    from .profiles import parse_dashboard_profile
+
+    agent = msg["agent_id"]
+    if agent not in {item["entity_id"] for item in design_agents(hass, connection.user)}:
+        connection.send_error(msg["id"], "invalid_format", "Choose an agent configured exclusively with Butler Dashboard Design")
+        return
+    try:
+        profile = parse_dashboard_profile(msg["profile"]).as_dict()
+    except ProfileValidationError as error:
+        _send_profile_error(connection, msg, error)
+        return
+    request = DesignRequest(profile, msg["page_id"], msg["mode"], connection.user, agent)
+    active = hass.data.setdefault(REQUESTS, {})
+    if any(item.user.id == connection.user.id for item in active.values()):
+        connection.send_error(msg["id"], "busy", "Wait for your current design request")
+        return
+    context = Context(user_id=connection.user.id)
+    active[context.id] = request
+    try:
+        async with timeout(90):
+            result = await async_converse(
+                hass, msg["prompt"], msg.get("conversation_id"), context, agent_id=agent,
+            )
+    except (TimeoutError, ValueError):
+        connection.send_error(msg["id"], "design_failed", "The Home Assistant design agent could not complete the request")
+        return
+    finally:
+        active.pop(context.id, None)
+    response = result.response.as_dict()
+    if response["response_type"] == "error":
+        connection.send_error(msg["id"], "design_failed", "The Home Assistant design agent returned an error")
+        return
+    speech = response.get("speech", {}).get("plain", {}).get("speech", "")
+    connection.send_result(msg["id"], {
+        "message": speech[:4000] or ("Draft page ready to review." if request.changed else "No page changes were proposed."),
+        "conversation_id": result.conversation_id,
+        "profile": request.profile if request.changed else None,
+    })
 
 
 @callback

@@ -370,11 +370,100 @@ class BiofectsButlerPanel extends HTMLElement {
     ).join("");
     return `
       ${this._displayEditorContext()}
+      ${this._designChat(activeScreen)}
       ${draftOptions || restore ? `<div class="button-row" aria-label="Saved drafts"><span>Saved drafts</span>${draftOptions}${restore}</div>` : ""}
       <div class="screen-workspace"><aside class="screen-list"><div class="screen-list-heading"><label>2 · CHOOSE A SCREEN</label><button class="add-screen-tab" title="Add dashboard" data-action="add-screen">+</button></div>
         ${profile.screens.map((screen) => `<button class="screen-tab ${screen.screen_id === activeScreen.screen_id ? "selected" : ""}" data-action="select-screen" data-screen-id="${escapeHtml(screen.screen_id)}">${escapeHtml(screen.title)}</button>`).join("")}
       </aside><div class="screens"><div class="button-row" aria-label="Views">${viewButtons}<button data-action="add-page-view">Add view</button>${activeLayout !== activeScreen ? '<button data-action="remove-page-view">Remove view</button>' : ""}</div>${this._screenEditor(activeLayout, pageIndex, activeScreen)}</div></div>
       ${this._renderEditorDialog()}`;
+  }
+
+  _designChat(page) {
+    const state = this._designAI || {};
+    const agents = state.agents || [];
+    const messages = (state.messages || []).map(({speaker, text}) =>
+      `<p><strong>${speaker === "user" ? "You" : "Design AI"}</strong> ${escapeHtml(text)}</p>`
+    ).join("");
+    return `<section class="section-block"><button data-action="toggle-design-ai" aria-expanded="${Boolean(state.open)}">Design with AI</button>
+      ${state.open ? `<div data-design-chat>
+        ${agents.length ? `
+          <label>Design agent<select data-design-agent>${agents.map((agent) => `<option value="${escapeHtml(agent.entity_id)}" ${agent.entity_id === state.agent ? "selected" : ""}>${escapeHtml(agent.name)}</option>`).join("")}</select></label>
+          <label>Scope<select data-design-mode><option value="new" ${state.mode !== "edit" ? "selected" : ""}>Add a new page</option><option value="edit" ${state.mode === "edit" ? "selected" : ""}>Edit ${escapeHtml(page.title)}</option></select></label>
+          <div aria-live="polite">${messages}</div>
+          <label>What would you like to design?<textarea data-design-prompt maxlength="4000" rows="3" placeholder="Build a garage page with my door sensor and temperature.">${escapeHtml(state.prompt || "")}</textarea></label>
+          <button data-action="send-design-ai" ${state.busy ? "disabled" : ""}>${state.busy ? "Designing…" : "Send"}</button>
+          <p>Review proposed changes in the canvas before publishing.</p>`
+          : `<p>${state.loading ? "Checking compatible agents…" : "Configure a conversation agent with Butler Dashboard Design as its only tool set."}</p><button data-action="load-design-agents">Refresh agents</button>`}
+        ${state.error ? `<p role="alert">${escapeHtml(state.error)}</p>` : ""}
+      </div>` : ""}
+    </section>`;
+  }
+
+  async _loadDesignAgents() {
+    const state = this._designAI;
+    if (state.loading) return;
+    state.loading = true;
+    state.error = "";
+    this._render();
+    try {
+      const {agents} = await this._hass.callWS({type: "biofects_butler/dashboard_design_agents"});
+      state.agents = agents;
+    } catch (error) {
+      state.error = error?.message || "Could not load design agents.";
+    } finally {
+      state.loading = false;
+      this._render();
+    }
+  }
+
+  async _sendDesignPrompt() {
+    const state = this._designAI;
+    const editor = this.shadowRoot.querySelector("[data-design-chat]");
+    const prompt = editor?.querySelector("[data-design-prompt]")?.value.trim();
+    if (!prompt || state.busy) return;
+    const agent = editor.querySelector("[data-design-agent]").value;
+    const mode = editor.querySelector("[data-design-mode]").value;
+    const current = this._draft;
+    const draft = JSON.stringify(current);
+    const pageId = this._activeScreenId || current.default_screen_id;
+    const scope = `${agent}:${current.profile_id}:${pageId}:${mode}`;
+    if (state.scope !== scope) {
+      state.conversationId = null;
+      state.messages = [];
+    }
+    Object.assign(state, {scope, agent, mode, busy: true, prompt: "", error: ""});
+    state.messages.push({speaker: "user", text: prompt});
+    this._render();
+    try {
+      const result = await this._hass.callWS({
+        type: "biofects_butler/design_dashboard", agent_id: agent, mode,
+        page_id: pageId, profile: JSON.parse(draft), prompt,
+        ...(state.conversationId ? {conversation_id: state.conversationId} : {}),
+      });
+      state.conversationId = result.conversation_id;
+      state.messages.push({speaker: "assistant", text: result.message});
+      if (result.profile && JSON.stringify(this._draft) === draft) {
+        const newPage = result.profile.screens.find((page) => !current.screens.some((old) => old.screen_id === page.screen_id));
+        this._draft = result.profile;
+        this._activeScreenId = newPage?.screen_id || pageId;
+        this._activeViewId = null;
+        this._activeSectionSlot = null;
+        this._canvasCard = null;
+        if (newPage) {
+          state.mode = "edit";
+          state.scope = `${agent}:${current.profile_id}:${newPage.screen_id}:edit`;
+        }
+        this._message = "AI draft ready to review. Displays still use the published layout.";
+      } else if (result.profile) {
+        state.error = "The layout changed while the agent was working. Send the request again to use the latest draft.";
+      }
+    } catch (error) {
+      state.error = error?.message || "The design request failed.";
+      state.prompt = prompt;
+    } finally {
+      state.busy = false;
+      this._render();
+    }
   }
 
   _conversationBackends() {
@@ -1358,6 +1447,15 @@ class BiofectsButlerPanel extends HTMLElement {
       await this[`_${action.replace("-profile", "Profile")}`]?.();
       return;
     }
+    if (action === "toggle-design-ai") {
+      this._designAI ||= {open: false};
+      this._designAI.open = !this._designAI.open;
+      if (this._designAI.open && !this._designAI.agents) await this._loadDesignAgents();
+      else this._render();
+      return;
+    }
+    if (action === "load-design-agents") { await this._loadDesignAgents(); return; }
+    if (action === "send-design-ai") { await this._sendDesignPrompt(); return; }
     if (action === "save-draft") { await this._saveDraft(); return; }
     if (action === "open-draft") { this._openDraft(button.dataset.profileId); return; }
     if (action === "restore-profile") { await this._restoreProfile(); return; }

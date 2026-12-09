@@ -1,0 +1,223 @@
+"""Home Assistant LLM tools scoped to one in-memory Butler editor draft."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass
+import json
+import re
+from typing import Any
+
+import probatio
+import voluptuous as vol
+
+from homeassistant.auth.permissions.const import POLICY_READ
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import llm
+
+from .profiles import ProfileValidationError, parse_dashboard_profile
+
+API_ID = "butler_dashboard_design"
+REQUESTS = "butler_dashboard_design_requests"
+MAX_PAGE_JSON = 24_000
+INVALID_STATES = {"unavailable", "unknown"}
+
+
+@dataclass
+class DesignRequest:
+    profile: dict
+    page_id: str
+    mode: str
+    user: Any
+    agent_id: str
+    changed: bool = False
+
+
+def apply_page(request: DesignRequest, text: str, known_entities: set[str]) -> dict:
+    """Validate a proposed page without modifying another page or publishing."""
+    if len(text) > MAX_PAGE_JSON:
+        raise ProfileValidationError("The proposed page is too large")
+    page = json.loads(text)
+    if not isinstance(page, dict):
+        raise ProfileValidationError("The tool requires a page object")
+    profile = deepcopy(request.profile)
+    pages = profile["screens"]
+    existing = next((p for p in pages if p["screen_id"] == request.page_id), None)
+    if request.mode == "edit":
+        if existing is None:
+            raise ProfileValidationError("The selected page no longer exists")
+        page["screen_id"] = request.page_id
+        if "views" in existing:
+            page["views"] = existing["views"]
+        else:
+            page.pop("views", None)
+        pages[pages.index(existing)] = page
+    else:
+        base = re.sub(r"[^a-z0-9]+", "_", str(page.get("title", "")).lower()).strip("_")[:48] or "new_page"
+        used = {p["screen_id"] for p in pages}
+        page["screen_id"] = base
+        index = 2
+        while page["screen_id"] in used:
+            page["screen_id"] = f"{base}_{index}"
+            index += 1
+        page.pop("views", None)
+        page["composition"] = "freeform_grid"
+        pages.append(page)
+    profile["layout_center"] = True
+    validated = parse_dashboard_profile(profile).as_dict()
+    result = next(p for p in validated["screens"] if p["screen_id"] == page["screen_id"])
+    previously_bound = {
+        entity_id
+        for part in (existing or {}).get("sections", [])
+        for binding in part.get("bindings", [])
+        for entity_id in [binding.get("target_id"), *binding.get("entity_ids", [])]
+    } if request.mode == "edit" else set()
+    for section in result["sections"]:
+        for binding in section.get("bindings", []):
+            for entity_id in [binding.get("target_id"), *binding.get("entity_ids", [])]:
+                if entity_id and entity_id not in known_entities and entity_id not in previously_bound:
+                    raise ProfileValidationError(f"Unknown or inaccessible entity: {entity_id}")
+    # The other pages retain their exact representation, including bindings and views.
+    profile["screens"] = [result if p["screen_id"] == result["screen_id"] else p for p in pages]
+    return profile
+
+
+class FindEntities(llm.Tool):
+    name = "find_dashboard_entities"
+    description = "Find real Home Assistant entities, scripts, scenes or automations for this draft. Query by entity name or identifier; empty query lists a small set."
+    parameters = probatio.Schema({vol.Required("query"): vol.All(str, vol.Length(max=120))})
+    integration = "biofects_butler"
+    annotations = llm.ToolAnnotations(read_only=True, destructive=False, idempotent=True, open_world=False)
+
+    def __init__(self, request: DesignRequest):
+        self.request = request
+
+    async def async_call(self, hass, tool_input, llm_context):
+        terms = tool_input.tool_args["query"].lower().split()
+        found = []
+        for state in hass.states.async_all():
+            entity_id = state.entity_id
+            if not self.request.user.permissions.check_entity(entity_id, POLICY_READ):
+                continue
+            candidate = f"{state.name} {entity_id}".lower()
+            if all(term in candidate for term in terms):
+                found.append({"entity_id": entity_id, "name": state.name,
+                              "available": state.state not in INVALID_STATES})
+        return {"entities": found[:35], "more": len(found) > 35}
+
+
+class ReadPage(llm.Tool):
+    name = "read_dashboard_page"
+    description = "Read the current page layout and a list of page IDs in the draft. Existing service values are omitted; preserve them on unchanged actions."
+    integration = "biofects_butler"
+    annotations = llm.ToolAnnotations(read_only=True, destructive=False, idempotent=True, open_world=False)
+
+    def __init__(self, request: DesignRequest):
+        self.request = request
+
+    async def async_call(self, hass, tool_input, llm_context):
+        profile = self.request.profile
+        page = next((deepcopy(p) for p in profile["screens"] if p["screen_id"] == self.request.page_id), None)
+        if page:
+            page.pop("views", None)
+            for section in page["sections"]:
+                for action in section.get("actions", []):
+                    action.pop("data", None)
+        return {"mode": self.request.mode, "page": page,
+                "pages": [{"id": p["screen_id"], "title": p["title"]} for p in profile["screens"]]}
+
+
+class WritePage(llm.Tool):
+    name = "propose_dashboard_page"
+    description = "Propose the complete new or revised page as a JSON string. If validation fails, correct the reported field and call again. The editor previews valid proposals."
+    parameters = probatio.Schema({vol.Required("page_json"): vol.All(str, vol.Length(max=MAX_PAGE_JSON))})
+    integration = "biofects_butler"
+    annotations = llm.ToolAnnotations(destructive=False, open_world=False)
+
+    def __init__(self, request: DesignRequest):
+        self.request = request
+
+    async def async_call(self, hass, tool_input, llm_context):
+        if self.request.changed:
+            return {"error": "A page was already proposed. The user can review it in the editor."}
+        known = {entity_id for entity_id in hass.states.async_entity_ids()
+                 if self.request.user.permissions.check_entity(entity_id, POLICY_READ)}
+        try:
+            page_json = tool_input.tool_args["page_json"]
+            if self.request.mode == "edit":
+                page = json.loads(page_json)
+                if isinstance(page, dict):
+                    old = next(p for p in self.request.profile["screens"] if p["screen_id"] == self.request.page_id)
+                    sections = {p["section_id"]: p for p in old["sections"]}
+                    for section in page.get("sections", []):
+                        if not isinstance(section, dict):
+                            continue
+                        prior_actions = sections.get(section.get("section_id"), {}).get("actions", [])
+                        for action in section.get("actions", []):
+                            if not isinstance(action, dict) or "data" in action:
+                                continue
+                            match = next((prior for prior in prior_actions
+                                          if {k: v for k, v in prior.items() if k != "data"} == action), None)
+                            if match and "data" in match:
+                                action["data"] = match["data"]
+                    page_json = json.dumps(page)
+            self.request.profile = apply_page(self.request, page_json, known)
+        except (ProfileValidationError, ValueError, TypeError, KeyError) as err:
+            return {"error": str(err)}
+        self.request.changed = True
+        return {"result": "The draft page is ready to preview."}
+
+
+class DashboardDesignAPI(llm.API):
+    async def async_get_api_instance(self, llm_context):
+        context = llm_context.context
+        request = self.hass.data.get(REQUESTS, {}).get(context.id) if context else None
+        if request is None or llm_context.agent_id != request.agent_id or context.user_id != request.user.id:
+            return llm.APIInstance(self, "Dashboard design tools are available in the Butler editor.", llm_context, [])
+        instructions = (
+            "Design a Butler Home Assistant dashboard, not a home-control workflow. "
+            "Search for real entities using find_dashboard_entities. Use read_dashboard_page before editing. "
+            "Ask a short question when the intended entity or action is ambiguous. "
+            "Call propose_dashboard_page with JSON containing title, screen_id, composition, and sections. "
+            "For a new page set composition to freeform_grid. Sections require section_id, type, and a unique slot. "
+            "Use entity_controls for sensor or control cards, quick_commands for actions, weather for forecasts, "
+            "events for calendars, cameras for camera feeds, or heading for text. "
+            'Example page: {"screen_id":"overview","title":"Overview","composition":"freeform_grid",'
+            '"sections":[{"section_id":"welcome","type":"heading","slot":"welcome","title":"Welcome"}]}. '
+            "For heading content use title and secondary_title. "
+            'Example binding: {"kind":"entity","target_id":"sensor.example"}. '
+            "Use only fields supported by the layout schema. If the proposal tool returns an error, "
+            "fix the reported field and call it again before replying. "
+            "To run a script or automation use an activate action with its entity ID. "
+            "Each action has gesture (tap or hold) and type. Set grid_column/grid_row and column_span/row_span "
+            "to place panels. For edits retain unrelated panels, IDs, bindings, and actions. "
+            "Never request device control or publication. Briefly describe the draft after proposing it."
+        )
+        return llm.APIInstance(self, instructions, llm_context,
+                               [FindEntities(request), ReadPage(request), WritePage(request)])
+
+
+def design_agents(hass, user) -> list[dict]:
+    """Only use known agents configured with the design API as their sole tool set."""
+    from homeassistant.helpers import entity_registry as er
+
+    entities = er.async_get(hass)
+    agents = []
+    for state in hass.states.async_all("conversation"):
+        if not user.permissions.check_entity(state.entity_id, POLICY_READ):
+            continue
+        entity = entities.async_get(state.entity_id)
+        if entity is None or entity.platform not in {"local_openai", "openai_conversation"}:
+            continue
+        entry = hass.config_entries.async_get_entry(entity.config_entry_id) if entity.config_entry_id else None
+        if entry is None:
+            continue
+        if entity.config_subentry_id:
+            subentry = entry.subentries.get(entity.config_subentry_id)
+            options = subentry.data if subentry else {}
+        else:
+            options = entry.options
+        selected = options.get("llm_hass_api")
+        if selected == API_ID or selected == [API_ID]:
+            agents.append({"entity_id": state.entity_id, "name": state.name})
+    return agents

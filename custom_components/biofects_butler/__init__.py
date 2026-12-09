@@ -51,6 +51,12 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     profile_store = DashboardProfileStore(hass)
     await profile_store.async_load()
     hass.data.setdefault(DOMAIN, {})[DATA_PROFILE_STORE] = profile_store
+    from homeassistant.helpers import llm
+    from .dashboard_ai import API_ID, DashboardDesignAPI
+
+    llm.async_register_api(hass, DashboardDesignAPI(
+        hass=hass, id=API_ID, name="Butler Dashboard Design", requires_admin=True,
+    ))
     async_register_websocket_api(hass)
     await async_register_frontend(hass)
     options = config.get(DOMAIN, {})

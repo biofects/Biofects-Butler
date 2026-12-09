@@ -52,6 +52,8 @@ def test_registers_status_command(websocket_modules) -> None:
             module.websocket_convert_lovelace_yaml,
         module.websocket_save_dashboard_profile,
         module.websocket_get_profile_drafts,
+        module.websocket_dashboard_design_agents,
+        module.websocket_design_dashboard,
         module.websocket_save_profile_draft,
         module.websocket_restore_profile,
         module.websocket_delete_dashboard_profile,
