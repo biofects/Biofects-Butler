@@ -125,6 +125,7 @@ AVATAR_ONLY_REQUEST = re.compile(
     r"|(?:just|only) (?:the )?(?:butler )?avatar"
     r"|l?i want (?:to have )?(?:the )?talking avatar as the only thing on (?:this|the) page"
     r"|i only want (?:the )?talking avatar on (?:this|the) page"
+    r"|make (?:this|the) page (?:just|only) (?:the )?talking avatar"
     r"|(?:the )?only thin[kg] (?:in|on) (?P<page_name>.+?) should be (?:the )?talking avatar)[.!]?",
     re.IGNORECASE,
 )
@@ -186,22 +187,26 @@ def add_avatar_draft(request: DesignRequest, prompt: str) -> tuple[dict | None, 
 
 HUE_PANEL_REQUEST = re.compile(
     r"(?:actually[, ]+)?(?:let['’]?s |please )?add(?: in)? a left (?:side[- ]?)?panel "
-    r"(?:that has|with) (?:4|four) buttons (?:to control|for|from) (?:4 |four )?(?:philips? )?hue lights[.!]?",
+    r"(?:that has|w(?:i)?th) (?:(?P<four>4|four) )?buttons?(?: cards?)? "
+    r"(?:in (?:2|two) columns )?(?:to control|for|from) "
+    r"(?:all |4 |four )?(?:phil{1,2}ips? )?hue lights[.!]?",
     re.IGNORECASE,
 )
 
 
 def hue_panel_draft(hass, request: DesignRequest, prompt: str) -> tuple[dict | None, str] | None:
-    """Put Hue toggle buttons beside a full-page avatar in an editor draft."""
-    if request.mode != "edit" or not HUE_PANEL_REQUEST.fullmatch(prompt):
+    """Put a two-column grid of Hue toggle buttons beside the avatar."""
+    if request.mode != "edit" or not (match := HUE_PANEL_REQUEST.fullmatch(prompt)):
         return None
     from homeassistant.helpers import entity_registry as er
 
-    page = next((page for page in request.profile["screens"] if page["screen_id"] == request.page_id), None)
-    if page is None:
-        raise ProfileValidationError("Select the page where you want the Hue panel")
+    page = selected_page(request)
     sections = page["sections"]
-    if len(sections) != 1 or sections[0]["type"] != "assistant":
+    avatar_panel = next((panel for panel in sections if panel["type"] == "assistant"), None)
+    existing = next((panel for panel in sections
+                     if panel["section_id"] in {"hue_lights", "hue_controls"}
+                     and panel["type"] == "quick_commands" and panel.get("title") == "Hue lights"), None)
+    if avatar_panel is None or any(panel is not avatar_panel and panel is not existing for panel in sections):
         return None
 
     registry = er.async_get(hass)
@@ -209,18 +214,25 @@ def hue_panel_draft(hass, request: DesignRequest, prompt: str) -> tuple[dict | N
     for state in hass.states.async_all("light"):
         entity = registry.async_get(state.entity_id)
         if (entity is not None and entity.platform == "hue" and not entity.disabled
-                and entity.translation_key != "hue_grouped_light" and state.state in {"on", "off"}
+                and entity.translation_key != "hue_grouped_light"
                 and request.user.permissions.check_entity(state.entity_id, POLICY_READ)):
             lights.append(state)
-    if len(lights) < 4:
-        return None, "I found fewer than four available individual Hue lights. Which light entities should the buttons use?"
-    chosen = sorted(lights, key=lambda state: (state.name.casefold(), state.entity_id))[:4]
+    lights.sort(key=lambda state: (state.name.casefold(), state.entity_id))
+    if match["four"]:
+        lights = [state for state in lights if state.state in {"on", "off"}]
+        if len(lights) < 4:
+            return None, "I found fewer than four available individual Hue lights. Which light entities should the buttons use?"
+        lights = lights[:4]
+    if not lights:
+        return None, "I found no individual Philips Hue lights to put in the panel."
+    if len(lights) > 20:
+        return None, f"I found {len(lights)} individual Hue lights. A panel holds 20 buttons. Which room or lights should go in this panel?"
     actions = [
         {"gesture": "tap", "type": "toggle", "target_id": state.entity_id,
          "name": state.name[:100], "icon": "mdi:lightbulb", "icon_height": 24}
-        for state in chosen
+        for state in lights
     ]
-    avatar = {**sections[0], "grid_column": 3, "grid_row": 1, "column_span": 4, "row_span": 2}
+    avatar = {**avatar_panel, "grid_column": 3, "grid_row": 1, "column_span": 4, "row_span": 2}
     slot = "hue_lights" if "hue_lights" not in {avatar["slot"], avatar["section_id"]} else "hue_controls"
     lights_panel = {
         "section_id": slot, "slot": slot, "type": "quick_commands", "title": "Hue lights",
@@ -230,8 +242,8 @@ def hue_panel_draft(hass, request: DesignRequest, prompt: str) -> tuple[dict | N
         **page, "composition": "freeform_grid", "grid_columns": 6, "sections": [lights_panel, avatar],
     }
     draft = apply_page(request, json.dumps(updated), set())
-    names = ", ".join(state.name for state in chosen)
-    return draft, f"Added four Hue toggle buttons on the left of the avatar: {names}."
+    names = ", ".join(state.name for state in lights)
+    return draft, f"The left panel now has {len(lights)} Hue toggle buttons in two columns beside the avatar: {names}."
 
 
 CLEAR_PAGE_REQUEST = re.compile(
