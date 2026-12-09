@@ -217,7 +217,7 @@ async def websocket_design_dashboard(hass, connection, msg):
     from homeassistant.core import Context
     from .dashboard_ai import (
         REQUESTS, DesignRequest, add_avatar_draft, avatar_only_draft, clear_page_draft, design_agents, hue_panel_draft,
-        rename_page_draft,
+        hue_inventory, rename_page_draft,
     )
     from .profiles import parse_dashboard_profile
 
@@ -234,6 +234,12 @@ async def websocket_design_dashboard(hass, connection, msg):
     active = hass.data.setdefault(REQUESTS, {})
     if any(item.user.id == connection.user.id for item in active.values()):
         connection.send_error(msg["id"], "busy", "Wait for your current design request")
+        return
+    inventory = hue_inventory(hass, request, msg["prompt"])
+    if inventory is not None:
+        connection.send_result(msg["id"], {
+            "message": inventory, "conversation_id": msg.get("conversation_id"), "profile": None,
+        })
         return
     try:
         direct_edit = rename_page_draft(request, msg["prompt"])
@@ -286,7 +292,7 @@ async def websocket_design_dashboard(hass, connection, msg):
     message = speech[:4000] or "Draft page ready to review."
     if not request.changed:
         message = "No changes were made to the draft."
-        if speech.strip().endswith("?"):
+        if request.searched or speech.strip().endswith("?"):
             message += f"\n\n{speech[:3900]}"
     connection.send_result(msg["id"], {
         "message": message,

@@ -31,6 +31,7 @@ class DesignRequest:
     user: Any
     agent_id: str
     changed: bool = False
+    searched: bool = False
 
 
 def apply_page(request: DesignRequest, text: str, known_entities: set[str]) -> dict:
@@ -96,7 +97,7 @@ def rename_page_draft(request: DesignRequest, prompt: str) -> tuple[dict, str] |
     page = next((page for page in request.profile["screens"] if page["screen_id"] == request.page_id), None)
     if page is None:
         raise ProfileValidationError("Select an existing page to rename")
-    generic_source_names = {"page", "the page", "this page", "selected page", "current page",
+    generic_source_names = {"page", "the page", "this", "this page", "selected page", "current page",
                             "title", "the title", "page title", "the page title"}
     source = match["source"]
     if source:
@@ -123,7 +124,8 @@ AVATAR_ONLY_REQUEST = re.compile(
     r"|(?:add|create|make) (?:me )?an avatar-only page"
     r"|(?:just|only) (?:the )?(?:butler )?avatar"
     r"|l?i want (?:to have )?(?:the )?talking avatar as the only thing on (?:this|the) page"
-    r"|i only want (?:the )?talking avatar on (?:this|the) page)[.!]?",
+    r"|i only want (?:the )?talking avatar on (?:this|the) page"
+    r"|(?:the )?only thin[kg] (?:in|on) (?P<page_name>.+?) should be (?:the )?talking avatar)[.!]?",
     re.IGNORECASE,
 )
 
@@ -132,9 +134,11 @@ def avatar_only_draft(request: DesignRequest, prompt: str) -> dict | None:
     """Use the native theme-aware assistant panel for an explicit avatar-only request."""
     if not (match := AVATAR_ONLY_REQUEST.fullmatch(prompt)):
         return None
-    if match["current"]:
+    if match["current"] or match["page_name"]:
         request.mode = "edit"
     selected = next((page for page in request.profile["screens"] if page["screen_id"] == request.page_id), None)
+    if match["page_name"] and (selected is None or _unquote_title(match["page_name"]).casefold() != selected["title"].casefold()):
+        raise ProfileValidationError("Select the page where you want the avatar")
     if request.mode == "edit" and selected is None:
         raise ProfileValidationError("The selected page no longer exists")
     page = {
@@ -181,8 +185,8 @@ def add_avatar_draft(request: DesignRequest, prompt: str) -> tuple[dict | None, 
 
 
 HUE_PANEL_REQUEST = re.compile(
-    r"(?:actually )?(?:let['’]?s |please )?add(?: in)? a left panel "
-    r"(?:that has|with) (?:4|four) buttons (?:to control|for) (?:4 |four )?hue lights[.!]?",
+    r"(?:actually[, ]+)?(?:let['’]?s |please )?add(?: in)? a left (?:side[- ]?)?panel "
+    r"(?:that has|with) (?:4|four) buttons (?:to control|for|from) (?:4 |four )?(?:philips? )?hue lights[.!]?",
     re.IGNORECASE,
 )
 
@@ -406,10 +410,74 @@ class EditCard(LayoutTool):
         return page
 
 
+SEARCH_ALIASES = {
+    "lights": "light", "automations": "automation", "scripts": "script", "scenes": "scene",
+    "sensors": "sensor", "switches": "switch", "cameras": "camera", "entities": "entity",
+    "philip": "philips", "phillip": "philips", "phillips": "philips",
+}
+SEARCH_WORDS = frozenset({"a", "all", "are", "do", "find", "for", "from", "have", "i", "in", "list",
+                          "me", "my", "of", "show", "the", "what", "which", "entity"})
+
+
+def search_entities(hass, request: DesignRequest, query: str, domain: str = "", integration: str = "") -> list[dict]:
+    """Find readable live entities by name, identifier, domain, or integration."""
+    from homeassistant.helpers import entity_registry as er
+
+    registry = er.async_get(hass)
+    terms = {
+        SEARCH_ALIASES.get(word, word) for word in re.findall(r"[a-z0-9]+", query.casefold())
+        if word not in SEARCH_WORDS
+    }
+    found = []
+    for state in hass.states.async_all(domain or None):
+        entity_id = state.entity_id
+        if not request.user.permissions.check_entity(entity_id, POLICY_READ):
+            continue
+        entry = registry.async_get(entity_id)
+        if entry is not None and entry.disabled:
+            continue
+        platform = entry.platform if entry is not None else ""
+        if integration and platform != integration:
+            continue
+        aliases = "philips" if platform == "hue" else ""
+        candidate = f"{state.name} {entity_id} {platform} {aliases}".casefold()
+        if all(term in candidate for term in terms):
+            found.append({
+                "entity_id": entity_id, "name": state.name, "domain": state.domain,
+                "integration": platform, "available": state.state not in INVALID_STATES,
+            })
+    return sorted(found, key=lambda item: (not item["available"], item["name"].casefold(), item["entity_id"]))
+
+
+HUE_INVENTORY_REQUEST = re.compile(
+    r"(?:what|which) lights (?:do i have|are (?:available|configured)) (?:in|from|on) (?:phil{1,2}ips? )?hue[?.]?",
+    re.IGNORECASE,
+)
+
+
+def hue_inventory(hass, request: DesignRequest, prompt: str) -> str | None:
+    if not HUE_INVENTORY_REQUEST.fullmatch(prompt):
+        return None
+    lights = search_entities(hass, request, "", domain="light", integration="hue")
+    if not lights:
+        return "I found no readable light entities from the Philips Hue integration."
+    lines = [f'{item["name"]} ({item["entity_id"]})' + ("" if item["available"] else " · unavailable")
+             for item in lights[:35]]
+    return "Philips Hue lights in Home Assistant:\n" + "\n".join(lines)
+
+
 class FindEntities(llm.Tool):
     name = "find_dashboard_entities"
-    description = "Find real Home Assistant entities, scripts, scenes or automations for this draft. Query by entity name or identifier; empty query lists a small set."
-    parameters = probatio.Schema({vol.Required("query"): vol.All(str, vol.Length(max=120))})
+    description = (
+        "Search live Home Assistant entities by name, entity ID, domain or integration. "
+        "Examples: query Philips Hue lights; domain automation for automations; domain script for scripts. "
+        "Use an empty query and a domain or integration to list matching entries."
+    )
+    parameters = probatio.Schema({
+        vol.Optional("query"): vol.All(str, vol.Length(max=120)),
+        vol.Optional("domain"): vol.All(str, vol.Length(max=40)),
+        vol.Optional("integration"): vol.All(str, vol.Length(max=60)),
+    })
     integration = "biofects_butler"
     annotations = llm.ToolAnnotations(read_only=True, destructive=False, idempotent=True, open_world=False)
 
@@ -417,16 +485,14 @@ class FindEntities(llm.Tool):
         self.request = request
 
     async def async_call(self, hass, tool_input, llm_context):
-        terms = tool_input.tool_args["query"].lower().split()
-        found = []
-        for state in hass.states.async_all():
-            entity_id = state.entity_id
-            if not self.request.user.permissions.check_entity(entity_id, POLICY_READ):
-                continue
-            candidate = f"{state.name} {entity_id}".lower()
-            if all(term in candidate for term in terms):
-                found.append({"entity_id": entity_id, "name": state.name,
-                              "available": state.state not in INVALID_STATES})
+        args = tool_input.tool_args
+        domain = args.get("domain", "").strip().casefold()
+        domain = SEARCH_ALIASES.get(domain, domain)
+        integration = args.get("integration", "").strip().casefold()
+        if integration in {"philips hue", "philip hue", "phillip hue"}:
+            integration = "hue"
+        found = search_entities(hass, self.request, args.get("query", ""), domain, integration)
+        self.request.searched = True
         return {"entities": found[:35], "more": len(found) > 35}
 
 
@@ -500,7 +566,9 @@ class DashboardDesignAPI(llm.API):
             return llm.APIInstance(self, "Dashboard design tools are available in the Butler editor.", llm_context, [])
         instructions = (
             "Design a Butler Home Assistant dashboard, not a home-control workflow. "
-            "Search for real entities using find_dashboard_entities. Use read_dashboard_page before editing. "
+            "Search for real entities using find_dashboard_entities, including integrations, devices exposed as entities, automations, scripts, and scenes. "
+            "For Hue use domain light and integration hue. If a query is empty, retry with just the appropriate domain or integration. "
+            "Use read_dashboard_page before editing. "
             "Ask a short question when the intended entity or action is ambiguous. "
             "Prefer edit_dashboard_page, edit_dashboard_panel, and edit_dashboard_card for incremental changes. "
             "Call edit_dashboard_page first to create a new page. These tools work on the current draft and may be called repeatedly. "
