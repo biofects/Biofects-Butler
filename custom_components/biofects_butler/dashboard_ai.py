@@ -426,7 +426,7 @@ class EditCard(LayoutTool):
 
 
 SEARCH_ALIASES = {
-    "lights": "light", "automations": "automation", "scripts": "script", "scenes": "scene",
+    "lights": "light", "bulb": "light", "bulbs": "light", "automations": "automation", "scripts": "script", "scenes": "scene",
     "sensors": "sensor", "switches": "switch", "cameras": "camera", "entities": "entity",
     "philip": "philips", "phillip": "philips", "phillips": "philips",
 }
@@ -439,6 +439,11 @@ def search_entities(hass, request: DesignRequest, query: str, domain: str = "", 
     from homeassistant.helpers import entity_registry as er
 
     registry = er.async_get(hass)
+    domain = domain.strip().casefold()
+    domain = SEARCH_ALIASES.get(domain, domain)
+    integration = integration.strip().casefold()
+    if re.fullmatch(r"phil{1,2}ips?[ _-]+hue", integration):
+        integration = "hue"
     terms = {
         SEARCH_ALIASES.get(word, word) for word in re.findall(r"[a-z0-9]+", query.casefold())
         if word not in SEARCH_WORDS
@@ -597,12 +602,9 @@ class FindEntities(llm.Tool):
 
     async def async_call(self, hass, tool_input, llm_context):
         args = tool_input.tool_args
-        domain = args.get("domain", "").strip().casefold()
-        domain = SEARCH_ALIASES.get(domain, domain)
-        integration = args.get("integration", "").strip().casefold()
-        if integration in {"philips hue", "philip hue", "phillip hue"}:
-            integration = "hue"
-        found = search_entities(hass, self.request, args.get("query", ""), domain, integration)
+        found = search_entities(
+            hass, self.request, args.get("query", ""), args.get("domain", ""), args.get("integration", ""),
+        )
         self.request.searched = True
         return {"entities": found[:35], "more": len(found) > 35}
 
