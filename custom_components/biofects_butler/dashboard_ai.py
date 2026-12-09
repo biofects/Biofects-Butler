@@ -307,20 +307,22 @@ class EditPage(LayoutTool):
     name = "edit_dashboard_page"
     description = (
         "Create the page in new mode, change selected page settings, or clear its panels. "
-        "Set clear_panels true only when asked to remove every panel. Additional panel tools can then build the layout."
+        "Set clear_panels true only when asked to remove every panel. For an avatar-only page, "
+        "set avatar_only true to replace the panels with the native full-page avatar in one step."
     )
     parameters = probatio.Schema({
         vol.Optional("title"): vol.All(str, vol.Length(min=1, max=80)),
         vol.Optional("composition"): vol.In(sorted(COMPOSITION_SLOTS)),
         vol.Optional("show_header"): bool,
         vol.Optional("clear_panels"): bool,
+        vol.Optional("avatar_only"): bool,
         vol.Optional("grid_columns"): vol.All(int, vol.Range(min=1, max=12)),
         vol.Optional("grid_row_height"): vol.All(int, vol.Range(min=80, max=400)),
         vol.Optional("grid_gap"): vol.All(int, vol.Range(min=0, max=32)),
         vol.Optional("font_scale"): vol.All(int, vol.Range(min=75, max=175)),
     })
 
-    def edit_page(self, hass, clear_panels=False, **settings):
+    def edit_page(self, hass, clear_panels=False, avatar_only=False, **settings):
         if self.request.mode == "new":
             if "title" not in settings:
                 raise ProfileValidationError("A new page requires a title")
@@ -328,6 +330,12 @@ class EditPage(LayoutTool):
         else:
             page = selected_page(self.request)
         page.update(settings)
+        if avatar_only:
+            avatar = next((panel for panel in page["sections"] if panel["type"] == "assistant"), None)
+            page.update(composition="full_page", show_header=False, sections=[{
+                "section_id": avatar["section_id"] if avatar else "avatar", "type": "assistant", "slot": "full_page",
+            }])
+            return page
         if clear_panels:
             page["sections"] = []
             if page["screen_id"] == "home" and page["composition"] == "radial_command_overview":
@@ -565,6 +573,98 @@ class BuildControlsPanel(LayoutTool):
         return "more_info"
 
 
+class ExpandControlsPanel(LayoutTool):
+    name = "expand_dashboard_controls_panel"
+    description = (
+        "When the user says 'all of them' or wants all matching devices in a panel already on the page, "
+        "expand the existing panel in place. It infers the domain and integration from its existing "
+        "entity targets. Supply section_id from the draft or omit it when there is one control panel. "
+        "Use avatar_side left or right when the user asks to keep or restore the talking avatar on that side. "
+        "Other panels keep their settings and content."
+    )
+    parameters = probatio.Schema({
+        vol.Optional("section_id"): str,
+        vol.Optional("domain"): str,
+        vol.Optional("integration"): str,
+        vol.Optional("avatar_side"): vol.In(["left", "right"]),
+    })
+
+    def edit_page(self, hass, section_id=None, domain="", integration="", avatar_side=None):
+        if self.request.mode != "edit":
+            raise ProfileValidationError("Select the existing page to edit")
+        from homeassistant.helpers import entity_registry as er
+
+        page = selected_page(self.request)
+        panels = [
+            panel for panel in page["sections"]
+            if panel["type"] in {"quick_commands", "entity_controls"}
+            and (section_id is None or panel["section_id"] == section_id)
+        ]
+        if len(panels) != 1:
+            raise ProfileValidationError("Choose the existing controls panel by section_id")
+        panel = panels[0]
+        key = "actions" if panel["type"] == "quick_commands" else "bindings"
+        existing = panel.get(key, [])
+        targets = [item["target_id"] for item in existing if "." in item.get("target_id", "")]
+        domains = {target.split(".", 1)[0] for target in targets}
+        registry = er.async_get(hass)
+        platforms = {entry.platform for target in targets if (entry := registry.async_get(target)) is not None}
+        domain = domain or (next(iter(domains)) if len(domains) == 1 else "")
+        integration = integration or (next(iter(platforms)) if len(platforms) == 1 else "")
+        if not (domain or integration):
+            raise ProfileValidationError("Specify the entity domain or integration to expand this panel")
+        matches = [item for item in search_entities(hass, self.request, "", domain, integration) if not item["is_group"]]
+        missing = [item for item in matches if item["entity_id"] not in targets]
+        if not matches:
+            raise ProfileValidationError("No matching entities were found")
+        if len(existing) + len(missing) > 20:
+            raise ProfileValidationError("More than 20 controls would fit this panel specification. Choose a narrower set.")
+        additions = []
+        for item in missing:
+            target_id = item["entity_id"]
+            if key == "actions":
+                additions.append({
+                    "gesture": "tap", "type": BuildControlsPanel.action_type(item["domain"]), "target_id": target_id,
+                    "name": item["name"][:100], "icon_height": 24,
+                    "icon": "mdi:lightbulb" if item["domain"] == "light" else "mdi:gesture-tap-button",
+                })
+            else:
+                additions.append({"kind": "entity", "target_id": target_id})
+        panel[key] = [*existing, *additions]
+        if avatar_side:
+            avatars = [item for item in page["sections"] if item["type"] == "assistant"]
+            if len(avatars) > 1:
+                raise ProfileValidationError("This page has multiple assistant panels. Choose one by section ID to move")
+            if len(page["sections"]) > len(avatars) + 1:
+                raise ProfileValidationError("This page has other panels. Use the panel editor to position the avatar without moving them")
+            if avatars:
+                avatar = avatars[0]
+            else:
+                used = {item[field] for item in page["sections"] for field in ("section_id", "slot")}
+                slot = "assistant"
+                index = 2
+                while slot in used:
+                    slot = f"assistant_{index}"
+                    index += 1
+                avatar = {"section_id": slot, "slot": slot, "type": "assistant"}
+            left = avatar_side == "left"
+            columns = page.get("grid_columns", 4)
+            if page["composition"] != "freeform_grid" or (
+                not avatars or not avatar.get("grid_column") or not panel.get("grid_column")
+                or (avatar["grid_column"] < panel["grid_column"]) != left
+            ):
+                avatar.update(grid_column=1 if left else 3, grid_row=1, column_span=4, row_span=2)
+                panel.update(grid_column=5 if left else 1, grid_row=1, column_span=2, row_span=2)
+                columns = 6
+            page.update(composition="freeform_grid", grid_columns=columns,
+                        sections=[avatar, panel] if left else [panel, avatar])
+        self.control_count = len(panel[key])
+        return page
+
+    def describe(self, draft):
+        return {**super().describe(draft), "control_count": self.control_count}
+
+
 HUE_INVENTORY_REQUEST = re.compile(
     r"(?:what|which) lights (?:do i have|are (?:available|configured)) (?:in|from|on) (?:phil{1,2}ips? )?hue[?.]?",
     re.IGNORECASE,
@@ -651,6 +751,12 @@ class WritePage(llm.Tool):
                 page = json.loads(page_json)
                 if isinstance(page, dict):
                     old = next(p for p in self.request.profile["screens"] if p["screen_id"] == self.request.page_id)
+                    if (any(section["type"] == "assistant" for section in old["sections"])
+                            and not any(isinstance(section, dict) and section.get("type") == "assistant"
+                                        for section in page.get("sections", []))):
+                        raise ProfileValidationError(
+                            "This proposal would remove the avatar. Keep the assistant panel, or explicitly remove it with edit_dashboard_panel."
+                        )
                     sections = {p["section_id"]: p for p in old["sections"]}
                     for section in page.get("sections", []):
                         if not isinstance(section, dict):
@@ -684,12 +790,15 @@ class DashboardDesignAPI(llm.API):
             "For a group of entity controls beside an avatar or another panel, call build_dashboard_controls_panel "
             "directly with the desired side, title, kind, and entity filters. That tool moves the existing panel "
             "to the opposite side automatically; do not clear the page or change its composition first. "
+            "If the user says all of them or asks to expand the existing controls, call expand_dashboard_controls_panel. "
+            "When the user says keep the avatar on the left, pass avatar_side left even if the current draft lacks an avatar. "
+            "A request for Hue lights with no count means all individual Hue lights; leave limit unset. "
             "Example: title Bulbs, side right, kind buttons, domain light, integration hue. "
             "This filter selects every individual bulb automatically; do not pass entity IDs for all lights. "
             "For three automation buttons use domain automation and limit 3. "
             "For other edits use read_dashboard_page, then edit_dashboard_page, edit_dashboard_panel or edit_dashboard_card. "
             "In new mode create the page with edit_dashboard_page before adding panels. "
-            "For an avatar-only draft use full_page, hide the header and add a single assistant panel in slot full_page. "
+            "For an avatar-only draft call edit_dashboard_page with avatar_only true. "
             "Find real entity IDs by name, domain or integration with find_dashboard_entities. "
             "Use toggle for lights and switches and activate for scripts, scenes, or automations. "
             "Use propose_dashboard_page only for advanced fields unavailable through specialized tools. "
@@ -697,9 +806,19 @@ class DashboardDesignAPI(llm.API):
             "After a tool error, correct the tool arguments or ask a short question. "
             "Report the applied result once the tool succeeds. Do not control devices or publish."
         )
+        page = next((item for item in request.profile["screens"] if item["screen_id"] == request.page_id), None)
+        if page and request.mode == "edit":
+            panel_summary = [
+                {"id": panel["section_id"], "type": panel["type"], "title": panel.get("title"),
+                 "column": panel.get("grid_column"), "entities": [
+                     item.get("target_id") for item in [*panel.get("actions", []), *panel.get("bindings", [])]
+                 ][:20]}
+                for panel in page["sections"]
+            ]
+            instructions += " Current draft panels in the selected page: " + json.dumps(panel_summary)
         return llm.APIInstance(self, instructions, llm_context,
-                               [BuildControlsPanel(request), FindEntities(request), ReadPage(request), EditPage(request),
-                                EditPanel(request), EditCard(request), WritePage(request)])
+                               [ExpandControlsPanel(request), BuildControlsPanel(request), FindEntities(request),
+                                ReadPage(request), EditPage(request), EditPanel(request), EditCard(request), WritePage(request)])
 
 
 def design_agents(hass, user) -> list[dict]:
