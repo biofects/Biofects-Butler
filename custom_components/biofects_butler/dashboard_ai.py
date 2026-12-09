@@ -470,7 +470,8 @@ class BuildControlsPanel(LayoutTool):
     description = (
         "Build a panel from multiple real Home Assistant entities in one call. Use this for requests "
         "like a sidebar of buttons for a group of lights, or a panel of sensor cards. Filter by domain, "
-        "integration, name query, or exact entity IDs. Buttons use two columns. Specify title, side, "
+        "integration, name query, or exact entity IDs. Filters select individual entities; include groups "
+        "only by supplying their exact IDs. Buttons use two columns. Specify title, side, "
         "and kind. When adding alongside a single existing panel, it is kept on the opposite side."
     )
     parameters = probatio.Schema({
@@ -482,12 +483,11 @@ class BuildControlsPanel(LayoutTool):
         vol.Optional("query"): vol.All(str, vol.Length(max=120)),
         vol.Optional("entity_ids"): vol.All([str], vol.Length(min=1, max=20)),
         vol.Optional("limit"): vol.All(int, vol.Range(min=1, max=20)),
-        vol.Optional("include_groups"): bool,
     })
 
     def edit_page(
         self, hass, title, side, kind, domain="", integration="", query="", entity_ids=None,
-        limit=None, include_groups=False,
+        limit=None,
     ):
         if self.request.mode == "new":
             raise ProfileValidationError("Create the draft page before adding its controls")
@@ -500,7 +500,7 @@ class BuildControlsPanel(LayoutTool):
             if missing:
                 raise ProfileValidationError(f"Entity IDs outside the search or unavailable to this editor: {', '.join(sorted(missing))}")
             matches = [by_id[entity_id] for entity_id in dict.fromkeys(entity_ids)]
-        elif not include_groups:
+        else:
             matches = [item for item in matches if not item["is_group"]]
         if limit is not None:
             matches = matches[:limit]
@@ -683,6 +683,7 @@ class DashboardDesignAPI(llm.API):
             "directly with the desired side, title, kind, and entity filters. That tool moves the existing panel "
             "to the opposite side automatically; do not clear the page or change its composition first. "
             "Example: title Bulbs, side right, kind buttons, domain light, integration hue. "
+            "This filter selects every individual bulb automatically; do not pass entity IDs for all lights. "
             "For three automation buttons use domain automation and limit 3. "
             "For other edits use read_dashboard_page, then edit_dashboard_page, edit_dashboard_panel or edit_dashboard_card. "
             "In new mode create the page with edit_dashboard_page before adding panels. "
