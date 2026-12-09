@@ -215,7 +215,9 @@ async def websocket_design_dashboard(hass, connection, msg):
     from asyncio import timeout
     from homeassistant.components.conversation import async_converse
     from homeassistant.core import Context
-    from .dashboard_ai import REQUESTS, DesignRequest, add_avatar_draft, avatar_only_draft, design_agents
+    from .dashboard_ai import (
+        REQUESTS, DesignRequest, add_avatar_draft, avatar_only_draft, design_agents, rename_page_draft,
+    )
     from .profiles import parse_dashboard_profile
 
     agent = msg["agent_id"]
@@ -233,6 +235,11 @@ async def websocket_design_dashboard(hass, connection, msg):
         connection.send_error(msg["id"], "busy", "Wait for your current design request")
         return
     try:
+        rename = rename_page_draft(request, msg["prompt"])
+        if rename is not None:
+            renamed_profile, message = rename
+            connection.send_result(msg["id"], {"message": message, "conversation_id": None, "profile": renamed_profile})
+            return
         avatar_profile = avatar_only_draft(request, msg["prompt"])
         added_avatar = add_avatar_draft(request, msg["prompt"]) if avatar_profile is None else None
     except ProfileValidationError as error:
@@ -271,8 +278,11 @@ async def websocket_design_dashboard(hass, connection, msg):
         connection.send_error(msg["id"], "design_failed", "The Home Assistant design agent returned an error")
         return
     speech = response.get("speech", {}).get("plain", {}).get("speech", "")
+    message = speech[:4000] or "Draft page ready to review."
+    if not request.changed:
+        message = f"No changes were made to the draft.\n\n{speech[:3900]}" if speech else "No changes were made to the draft."
     connection.send_result(msg["id"], {
-        "message": speech[:4000] or ("Draft page ready to review." if request.changed else "No page changes were proposed."),
+        "message": message,
         "conversation_id": result.conversation_id,
         "profile": request.profile if request.changed else None,
     })

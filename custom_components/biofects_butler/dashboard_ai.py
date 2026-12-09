@@ -82,6 +82,28 @@ def apply_page(request: DesignRequest, text: str, known_entities: set[str]) -> d
     return profile
 
 
+RENAME_PAGE_REQUEST = re.compile(
+    r"(?:please )?(?:rename (?:the |this |selected |current )?page"
+    r"|(?:change|set) (?:the |this )?page(?: name| title)) to (?P<title>.+)",
+    re.IGNORECASE,
+)
+
+
+def rename_page_draft(request: DesignRequest, prompt: str) -> tuple[dict, str] | None:
+    """Rename the selected page without regenerating its layout."""
+    if not (match := RENAME_PAGE_REQUEST.fullmatch(prompt)):
+        return None
+    page = next((page for page in request.profile["screens"] if page["screen_id"] == request.page_id), None)
+    if page is None:
+        raise ProfileValidationError("Select an existing page to rename")
+    title = match["title"].strip()
+    if len(title) >= 2 and (title[0], title[-1]) in {('"', '"'), ("'", "'"), ("“", "”")}:
+        title = title[1:-1].strip()
+    request.mode = "edit"
+    profile = apply_page(request, json.dumps({**page, "title": title}), set())
+    return profile, f"Renamed the selected page draft to {title}."
+
+
 AVATAR_ONLY_REQUEST = re.compile(
     r"(?:please )?(?:(?:make|turn) (?P<current>this(?: page)?|the current page) (?:into )?"
     r"(?:an avatar-only page|(?:a page )?with (?:just|only) (?:the )?(?:butler )?avatar)"
@@ -256,7 +278,8 @@ class DashboardDesignAPI(llm.API):
             "To run a script or automation use an activate action with its entity ID. "
             "Each action has gesture (tap or hold) and type. Set grid_column/grid_row and column_span/row_span "
             "to place panels. For edits retain unrelated panels, IDs, bindings, and actions. "
-            "Never request device control or publication. Briefly describe the draft after proposing it."
+            "Never request device control or publication. For each new request that changes the layout, "
+            "submit the revised draft with the proposal tool. Describe changes only after the tool accepts them."
         )
         return llm.APIInstance(self, instructions, llm_context,
                                [FindEntities(request), ReadPage(request), WritePage(request)])
