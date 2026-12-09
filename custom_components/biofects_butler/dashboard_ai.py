@@ -297,6 +297,9 @@ class LayoutTool(llm.Tool):
             self.request.mode = "edit"
         self.request.profile = draft
         self.request.changed = True
+        return self.describe(draft)
+
+    def describe(self, draft):
         return {"result": "Draft updated", "page_id": self.request.page_id}
 
 
@@ -457,8 +460,104 @@ def search_entities(hass, request: DesignRequest, query: str, domain: str = "", 
             found.append({
                 "entity_id": entity_id, "name": state.name, "domain": state.domain,
                 "integration": platform, "available": state.state not in INVALID_STATES,
+                "is_group": platform == "group" or (entry is not None and entry.translation_key == "hue_grouped_light"),
             })
     return sorted(found, key=lambda item: (not item["available"], item["name"].casefold(), item["entity_id"]))
+
+
+class BuildControlsPanel(LayoutTool):
+    name = "build_dashboard_controls_panel"
+    description = (
+        "Build a panel from multiple real Home Assistant entities in one call. Use this for requests "
+        "like a sidebar of buttons for a group of lights, or a panel of sensor cards. Filter by domain, "
+        "integration, name query, or exact entity IDs. Buttons use two columns. Specify title, side, "
+        "and kind. When adding alongside a single existing panel, it is kept on the opposite side."
+    )
+    parameters = probatio.Schema({
+        vol.Required("title"): vol.All(str, vol.Length(min=1, max=80)),
+        vol.Required("side"): vol.In(["left", "right"]),
+        vol.Required("kind"): vol.In(["buttons", "cards"]),
+        vol.Optional("domain"): vol.All(str, vol.Length(max=40)),
+        vol.Optional("integration"): vol.All(str, vol.Length(max=60)),
+        vol.Optional("query"): vol.All(str, vol.Length(max=120)),
+        vol.Optional("entity_ids"): vol.All([str], vol.Length(min=1, max=20)),
+        vol.Optional("limit"): vol.All(int, vol.Range(min=1, max=20)),
+        vol.Optional("include_groups"): bool,
+    })
+
+    def edit_page(
+        self, hass, title, side, kind, domain="", integration="", query="", entity_ids=None,
+        limit=None, include_groups=False,
+    ):
+        if self.request.mode == "new":
+            raise ProfileValidationError("Create the draft page before adding its controls")
+        if not any((domain, integration, query, entity_ids)):
+            raise ProfileValidationError("Supply a domain, integration, query, or specific entity IDs")
+        matches = search_entities(hass, self.request, query, domain, integration)
+        if entity_ids:
+            by_id = {item["entity_id"]: item for item in matches}
+            missing = set(entity_ids) - by_id.keys()
+            if missing:
+                raise ProfileValidationError(f"Entity IDs outside the search or unavailable to this editor: {', '.join(sorted(missing))}")
+            matches = [by_id[entity_id] for entity_id in dict.fromkeys(entity_ids)]
+        elif not include_groups:
+            matches = [item for item in matches if not item["is_group"]]
+        if limit is not None:
+            matches = matches[:limit]
+        if not matches:
+            raise ProfileValidationError("No entities matched. Use find_dashboard_entities to check the filter")
+        if len(matches) > 20:
+            raise ProfileValidationError(f"Found {len(matches)} entities. Narrow the filter or supply up to 20 entity IDs")
+
+        page = selected_page(self.request)
+        panels = page["sections"]
+        title_key = title.casefold()
+        panel_type = "quick_commands" if kind == "buttons" else "entity_controls"
+        existing = next((panel for panel in panels
+                         if panel.get("title", "").casefold() == title_key and panel["type"] == panel_type), None)
+        others = [panel for panel in panels if panel is not existing]
+        if len(others) > 1:
+            raise ProfileValidationError("This page has multiple existing panels. Use edit_dashboard_panel to place a panel without rearranging them")
+        used = {panel[key] for panel in others for key in ("section_id", "slot")}
+        base = re.sub(r"[^a-z0-9]+", "_", title_key).strip("_")[:48] or "controls"
+        section_id = existing["section_id"] if existing else base
+        index = 2
+        while section_id in used:
+            section_id = f"{base}_{index}"
+            index += 1
+        group = {
+            "section_id": section_id, "slot": section_id, "title": title, "type": panel_type,
+            "grid_column": 1 if side == "left" else 5, "grid_row": 1, "column_span": 2, "row_span": 2,
+        }
+        if kind == "buttons":
+            group["actions"] = [
+                {"gesture": "tap", "type": self.action_type(item["domain"]), "target_id": item["entity_id"],
+                 "name": item["name"][:100], "icon_height": 24,
+                 "icon": "mdi:lightbulb" if item["domain"] == "light" else "mdi:gesture-tap-button"}
+                for item in matches
+            ]
+        else:
+            group["bindings"] = [{"kind": "entity", "target_id": item["entity_id"]} for item in matches]
+        for panel in others:
+            panel.update(grid_column=3 if side == "left" else 1, grid_row=1, column_span=4, row_span=2)
+        page.update(composition="freeform_grid", grid_columns=6, sections=[group, *others] if side == "left" else [*others, group])
+        self.panel_id = section_id
+        return page
+
+    def describe(self, draft):
+        page = next(item for item in draft["screens"] if item["screen_id"] == self.request.page_id)
+        panel = next(item for item in page["sections"] if item["section_id"] == self.panel_id)
+        controls = panel.get("actions") or panel.get("bindings", [])
+        return {**super().describe(draft), "title": panel["title"], "column": panel["grid_column"],
+                "controls": [{"name": item.get("name"), "entity_id": item["target_id"]} for item in controls]}
+
+    @staticmethod
+    def action_type(domain):
+        if domain in {"script", "scene", "automation"}:
+            return "activate"
+        if domain in {"light", "switch", "fan", "input_boolean"}:
+            return "toggle"
+        return "more_info"
 
 
 HUE_INVENTORY_REQUEST = re.compile(
@@ -583,6 +682,9 @@ class DashboardDesignAPI(llm.API):
             "Use read_dashboard_page before editing. "
             "Ask a short question when the intended entity or action is ambiguous. "
             "Prefer edit_dashboard_page, edit_dashboard_panel, and edit_dashboard_card for incremental changes. "
+            "For a collection of buttons or cards beside another panel, call build_dashboard_controls_panel with "
+            "title, side, kind, and a filter. Example: title Lighting, side left, kind buttons, domain light, integration hue. "
+            "Call the tool in this turn instead of saying you plan to edit. "
             "Call edit_dashboard_page first to create a new page. These tools work on the current draft and may be called repeatedly. "
             "Use propose_dashboard_page only for advanced layouts requiring fields the editing tools do not expose. "
             "Its page JSON contains title, screen_id, composition, and sections. "
@@ -602,12 +704,12 @@ class DashboardDesignAPI(llm.API):
             "To run a script or automation use an activate action with its entity ID. "
             "Each action has gesture (tap or hold) and type. Set grid_column/grid_row and column_span/row_span "
             "to place panels. For edits retain unrelated panels, IDs, bindings, and actions. "
-            "Never request device control or publication. For each new request that changes the layout, "
-            "submit the revised draft with the proposal tool. Describe changes only after the tool accepts them."
+            "Never request device control or publication. For each layout change, call the most specific editing tool "
+            "and check its result. Describe only accepted changes. Use the actual returned entity IDs and names when listing controls."
         )
         return llm.APIInstance(self, instructions, llm_context,
                                [FindEntities(request), ReadPage(request), EditPage(request), EditPanel(request),
-                                EditCard(request), WritePage(request)])
+                                EditCard(request), BuildControlsPanel(request), WritePage(request)])
 
 
 def design_agents(hass, user) -> list[dict]:
