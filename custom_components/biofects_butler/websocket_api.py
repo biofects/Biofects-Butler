@@ -216,7 +216,7 @@ async def websocket_design_dashboard(hass, connection, msg):
     from homeassistant.components.conversation import async_converse
     from homeassistant.core import Context
     from .dashboard_ai import (
-        REQUESTS, DesignRequest, add_avatar_draft, avatar_only_draft, design_agents, hue_panel_draft,
+        REQUESTS, DesignRequest, add_avatar_draft, avatar_only_draft, clear_page_draft, design_agents, hue_panel_draft,
         rename_page_draft,
     )
     from .profiles import parse_dashboard_profile
@@ -237,6 +237,8 @@ async def websocket_design_dashboard(hass, connection, msg):
         return
     try:
         direct_edit = rename_page_draft(request, msg["prompt"])
+        if direct_edit is None:
+            direct_edit = clear_page_draft(request, msg["prompt"])
         if direct_edit is None:
             direct_edit = hue_panel_draft(hass, request, msg["prompt"])
         if direct_edit is not None:
@@ -283,7 +285,9 @@ async def websocket_design_dashboard(hass, connection, msg):
     speech = response.get("speech", {}).get("plain", {}).get("speech", "")
     message = speech[:4000] or "Draft page ready to review."
     if not request.changed:
-        message = f"No changes were made to the draft.\n\n{speech[:3900]}" if speech else "No changes were made to the draft."
+        message = "No changes were made to the draft."
+        if speech.strip().endswith("?"):
+            message += f"\n\n{speech[:3900]}"
     connection.send_result(msg["id"], {
         "message": message,
         "conversation_id": result.conversation_id,

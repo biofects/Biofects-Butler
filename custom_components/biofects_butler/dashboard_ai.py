@@ -15,7 +15,7 @@ from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import llm
 
-from .profiles import ProfileValidationError, parse_dashboard_profile
+from .profiles import COMPOSITION_SLOTS, SECTION_TYPES, ProfileValidationError, parse_dashboard_profile
 
 API_ID = "butler_dashboard_design"
 REQUESTS = "butler_dashboard_design_requests"
@@ -83,7 +83,7 @@ def apply_page(request: DesignRequest, text: str, known_entities: set[str]) -> d
 
 
 RENAME_PAGE_REQUEST = re.compile(
-    r"(?:please )?(?:rename (?P<source>.+?)"
+    r"(?:please )?(?:rename(?: (?P<source>.+?))?"
     r"|(?:change|set) (?:the |this )?(?:page(?: name| title)|title)) to (?P<title>.+)",
     re.IGNORECASE,
 )
@@ -122,7 +122,8 @@ AVATAR_ONLY_REQUEST = re.compile(
     r"(?:an avatar-only page|(?:a page )?with (?:just|only) (?:the )?(?:butler )?avatar)"
     r"|(?:add|create|make) (?:me )?an avatar-only page"
     r"|(?:just|only) (?:the )?(?:butler )?avatar"
-    r"|l?i want (?:to have )?(?:the )?talking avatar as the only thing on (?:this|the) page)[.!]?",
+    r"|l?i want (?:to have )?(?:the )?talking avatar as the only thing on (?:this|the) page"
+    r"|i only want (?:the )?talking avatar on (?:this|the) page)[.!]?",
     re.IGNORECASE,
 )
 
@@ -229,6 +230,182 @@ def hue_panel_draft(hass, request: DesignRequest, prompt: str) -> tuple[dict | N
     return draft, f"Added four Hue toggle buttons on the left of the avatar: {names}."
 
 
+CLEAR_PAGE_REQUEST = re.compile(
+    r"(?:please )?(?:clear (?:this|the) page(?: of all (?:cards and panels|panels and cards|cards|panels))?"
+    r"|remove all (?:cards and panels|panels and cards|cards|panels) (?:from|on) (?:this|the) page)[.!]?",
+    re.IGNORECASE,
+)
+
+
+def clear_page_draft(request: DesignRequest, prompt: str) -> tuple[dict, str] | None:
+    """Clear the selected page explicitly, including its assistant panel."""
+    if not CLEAR_PAGE_REQUEST.fullmatch(prompt):
+        return None
+    page = selected_page(request)
+    request.mode = "edit"
+    page["sections"] = []
+    if page["screen_id"] == "home" and page["composition"] == "radial_command_overview":
+        page["composition"] = "freeform_grid"
+    draft = apply_page(request, json.dumps(page), set())
+    return draft, "Cleared all cards and panels from the selected page draft."
+
+
+def selected_page(request: DesignRequest) -> dict:
+    page = next((page for page in request.profile["screens"] if page["screen_id"] == request.page_id), None)
+    if page is None:
+        raise ProfileValidationError("Select an existing page or create a new draft page first")
+    return deepcopy(page)
+
+
+def known_entities(hass, request: DesignRequest) -> set[str]:
+    return {entity_id for entity_id in hass.states.async_entity_ids()
+            if request.user.permissions.check_entity(entity_id, POLICY_READ)}
+
+
+class LayoutTool(llm.Tool):
+    integration = "biofects_butler"
+    annotations = llm.ToolAnnotations(destructive=False, open_world=False)
+
+    def __init__(self, request: DesignRequest):
+        self.request = request
+
+    async def async_call(self, hass, tool_input, llm_context):
+        try:
+            page = self.edit_page(hass, **tool_input.tool_args)
+            old_ids = {item["screen_id"] for item in self.request.profile["screens"]}
+            draft = apply_page(self.request, json.dumps(page), known_entities(hass, self.request))
+        except (ProfileValidationError, IndexError, KeyError, TypeError, ValueError) as error:
+            return {"error": str(error)}
+        if self.request.mode == "new":
+            self.request.page_id = next(item["screen_id"] for item in draft["screens"] if item["screen_id"] not in old_ids)
+            self.request.mode = "edit"
+        self.request.profile = draft
+        self.request.changed = True
+        return {"result": "Draft updated", "page_id": self.request.page_id}
+
+
+class EditPage(LayoutTool):
+    name = "edit_dashboard_page"
+    description = (
+        "Create the page in new mode, change selected page settings, or clear its panels. "
+        "Set clear_panels true only when asked to remove every panel. Additional panel tools can then build the layout."
+    )
+    parameters = probatio.Schema({
+        vol.Optional("title"): vol.All(str, vol.Length(min=1, max=80)),
+        vol.Optional("composition"): vol.In(sorted(COMPOSITION_SLOTS)),
+        vol.Optional("show_header"): bool,
+        vol.Optional("clear_panels"): bool,
+        vol.Optional("grid_columns"): vol.All(int, vol.Range(min=1, max=12)),
+        vol.Optional("grid_row_height"): vol.All(int, vol.Range(min=80, max=400)),
+        vol.Optional("grid_gap"): vol.All(int, vol.Range(min=0, max=32)),
+        vol.Optional("font_scale"): vol.All(int, vol.Range(min=75, max=175)),
+    })
+
+    def edit_page(self, hass, clear_panels=False, **settings):
+        if self.request.mode == "new":
+            if "title" not in settings:
+                raise ProfileValidationError("A new page requires a title")
+            page = {"screen_id": "new_page", "composition": "freeform_grid", "sections": []}
+        else:
+            page = selected_page(self.request)
+        page.update(settings)
+        if clear_panels:
+            page["sections"] = []
+            if page["screen_id"] == "home" and page["composition"] == "radial_command_overview":
+                page["composition"] = "freeform_grid"
+        return page
+
+
+class EditPanel(LayoutTool):
+    name = "edit_dashboard_panel"
+    description = (
+        "Add, update, move, resize, reorder or remove a panel by its section ID. "
+        "Use type assistant for the talking avatar. Grid positions start at 1 and 0 means automatic. "
+        "For fixed page compositions supply an available slot when adding a panel."
+    )
+    parameters = probatio.Schema({
+        vol.Required("operation"): vol.In(["add", "update", "remove"]),
+        vol.Required("section_id"): vol.All(str, vol.Length(min=1, max=64)),
+        vol.Optional("type"): vol.In(sorted(SECTION_TYPES)),
+        vol.Optional("slot"): str,
+        vol.Optional("title"): str,
+        vol.Optional("secondary_title"): str,
+        vol.Optional("default_image"): str,
+        vol.Optional("grid_column"): vol.All(int, vol.Range(min=0, max=12)),
+        vol.Optional("grid_row"): vol.All(int, vol.Range(min=0, max=40)),
+        vol.Optional("column_span"): vol.All(int, vol.Range(min=1, max=12)),
+        vol.Optional("row_span"): vol.All(int, vol.Range(min=1, max=8)),
+        vol.Optional("position"): vol.All(int, vol.Range(min=1, max=20)),
+    })
+
+    def edit_page(self, hass, operation, section_id, position=None, **settings):
+        if self.request.mode == "new":
+            raise ProfileValidationError("Call edit_dashboard_page with a title to create the page first")
+        page = selected_page(self.request)
+        sections = page["sections"]
+        panel = next((item for item in sections if item["section_id"] == section_id), None)
+        if operation == "add":
+            if panel is not None or "type" not in settings:
+                raise ProfileValidationError("A new panel requires a unique section_id and a type")
+            default_slot = "full_page" if page["composition"] == "full_page" else section_id
+            panel = {"section_id": section_id, "slot": default_slot}
+            sections.append(panel)
+        elif panel is None:
+            raise ProfileValidationError(f"Unknown panel: {section_id}")
+        if operation == "remove":
+            sections.remove(panel)
+        else:
+            panel.update(settings)
+            if position is not None:
+                sections.remove(panel)
+                sections.insert(position - 1, panel)
+        return page
+
+
+class EditCard(LayoutTool):
+    name = "edit_dashboard_card"
+    description = (
+        "Add or remove an entity card or a command button in a panel. "
+        "Use entity ID from entity search. Button actions support toggle, more_info, or activate for scripts, scenes and automations."
+    )
+    parameters = probatio.Schema({
+        vol.Required("operation"): vol.In(["add", "remove"]),
+        vol.Required("section_id"): str,
+        vol.Required("entity_id"): str,
+        vol.Optional("kind"): vol.In(["card", "button"]),
+        vol.Optional("action"): vol.In(["toggle", "more_info", "activate"]),
+        vol.Optional("name"): str,
+    })
+
+    def edit_page(self, hass, operation, section_id, entity_id, kind="card", action=None, name=None):
+        if self.request.mode == "new":
+            raise ProfileValidationError("Create the draft page and panel first")
+        page = selected_page(self.request)
+        panel = next((item for item in page["sections"] if item["section_id"] == section_id), None)
+        if panel is None:
+            raise ProfileValidationError(f"Unknown panel: {section_id}")
+        items = panel.setdefault("actions" if kind == "button" else "bindings", [])
+        matches = [item for item in items if item.get("target_id") == entity_id]
+        if operation == "remove":
+            for item in matches:
+                items.remove(item)
+            return page
+        if entity_id not in known_entities(hass, self.request):
+            raise ProfileValidationError(f"Unknown or inaccessible entity: {entity_id}")
+        if matches:
+            raise ProfileValidationError(f"{entity_id} is already in this panel as a {kind}")
+        if kind == "button":
+            if action is None:
+                raise ProfileValidationError("Choose toggle, more_info, or activate for this button")
+            item = {"target_id": entity_id, "gesture": "tap", "type": action}
+        else:
+            item = {"target_id": entity_id, "kind": "entity"}
+        if name:
+            item["name"] = name
+        items.append(item)
+        return page
+
+
 class FindEntities(llm.Tool):
     name = "find_dashboard_entities"
     description = "Find real Home Assistant entities, scripts, scenes or automations for this draft. Query by entity name or identifier; empty query lists a small set."
@@ -325,7 +502,10 @@ class DashboardDesignAPI(llm.API):
             "Design a Butler Home Assistant dashboard, not a home-control workflow. "
             "Search for real entities using find_dashboard_entities. Use read_dashboard_page before editing. "
             "Ask a short question when the intended entity or action is ambiguous. "
-            "Call propose_dashboard_page with JSON containing title, screen_id, composition, and sections. "
+            "Prefer edit_dashboard_page, edit_dashboard_panel, and edit_dashboard_card for incremental changes. "
+            "Call edit_dashboard_page first to create a new page. These tools work on the current draft and may be called repeatedly. "
+            "Use propose_dashboard_page only for advanced layouts requiring fields the editing tools do not expose. "
+            "Its page JSON contains title, screen_id, composition, and sections. "
             "For a new page set composition to freeform_grid. Sections require section_id, type, and a unique slot. "
             "Use entity_controls for sensor or control cards, quick_commands for actions, weather for forecasts, "
             "events for calendars, cameras for camera feeds, or heading for text. "
@@ -346,7 +526,8 @@ class DashboardDesignAPI(llm.API):
             "submit the revised draft with the proposal tool. Describe changes only after the tool accepts them."
         )
         return llm.APIInstance(self, instructions, llm_context,
-                               [FindEntities(request), ReadPage(request), WritePage(request)])
+                               [FindEntities(request), ReadPage(request), EditPage(request), EditPanel(request),
+                                EditCard(request), WritePage(request)])
 
 
 def design_agents(hass, user) -> list[dict]:
