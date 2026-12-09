@@ -203,6 +203,7 @@ def websocket_dashboard_design_agents(hass, connection, msg):
     vol.Required("type"): "biofects_butler/design_dashboard",
     vol.Required("profile"): dict,
     vol.Required("page_id"): str,
+    vol.Optional("view_id"): str,
     vol.Required("mode"): vol.In(("new", "edit")),
     vol.Required("agent_id"): str,
     vol.Required("prompt"): vol.All(str, vol.Strip, vol.Length(min=1, max=4000)),
@@ -230,7 +231,14 @@ async def websocket_design_dashboard(hass, connection, msg):
     except ProfileValidationError as error:
         _send_profile_error(connection, msg, error)
         return
-    request = DesignRequest(profile, msg["page_id"], msg["mode"], connection.user, agent)
+    view_id = msg.get("view_id") if msg["mode"] == "edit" else None
+    if view_id and not any(
+        page["screen_id"] == msg["page_id"] and any(view["screen_id"] == view_id for view in page.get("views", []))
+        for page in profile["screens"]
+    ):
+        connection.send_error(msg["id"], "invalid_format", "The selected view no longer exists")
+        return
+    request = DesignRequest(profile, msg["page_id"], msg["mode"], connection.user, agent, view_id=view_id)
     active = hass.data.setdefault(REQUESTS, {})
     if any(item.user.id == connection.user.id for item in active.values()):
         connection.send_error(msg["id"], "busy", "Wait for your current design request")
@@ -242,17 +250,17 @@ async def websocket_design_dashboard(hass, connection, msg):
         })
         return
     try:
-        direct_edit = rename_page_draft(request, msg["prompt"])
-        if direct_edit is None:
+        direct_edit = rename_page_draft(request, msg["prompt"]) if not view_id else None
+        if not view_id and direct_edit is None:
             direct_edit = clear_page_draft(request, msg["prompt"])
-        if direct_edit is None:
+        if not view_id and direct_edit is None:
             direct_edit = hue_panel_draft(hass, request, msg["prompt"])
         if direct_edit is not None:
             edited_profile, message = direct_edit
             connection.send_result(msg["id"], {"message": message, "conversation_id": None, "profile": edited_profile})
             return
-        avatar_profile = avatar_only_draft(request, msg["prompt"])
-        added_avatar = add_avatar_draft(request, msg["prompt"]) if avatar_profile is None else None
+        avatar_profile = avatar_only_draft(request, msg["prompt"]) if not view_id else None
+        added_avatar = add_avatar_draft(request, msg["prompt"]) if not view_id and avatar_profile is None else None
     except ProfileValidationError as error:
         _send_profile_error(connection, msg, error)
         return
@@ -297,6 +305,7 @@ async def websocket_design_dashboard(hass, connection, msg):
     connection.send_result(msg["id"], {
         "message": message,
         "conversation_id": result.conversation_id,
+        "view_id": request.view_id,
         "profile": request.profile if request.changed else None,
     })
 

@@ -29,13 +29,15 @@ class ButlerDesigner extends HTMLElement {
   connectedCallback() {
     const profile = this.editor._draft;
     const page = profile.screens.find((item) => item.screen_id === this.editor._activeScreenId) || profile.screens[0];
-    if (this.profileId !== profile.profile_id || this.pageId !== page.screen_id) {
+    const view = page.views?.find((item) => item.screen_id === this.editor._activeViewId);
+    if (this.profileId !== profile.profile_id || this.pageId !== page.screen_id || this.viewId !== view?.screen_id) {
       this.resetConversation();
       this.mode = "edit";
     }
     this.profileId = profile.profile_id;
     this.pageId = page.screen_id;
-    this.pageTitle = page.title;
+    this.viewId = view?.screen_id;
+    this.pageTitle = view ? `${page.title} / ${view.title}` : page.title;
     this.render();
     if (!this.agents && !this.loading && !this.error) this.load();
   }
@@ -78,6 +80,7 @@ class ButlerDesigner extends HTMLElement {
       const result = await editor._hass.callWS({
         type: "biofects_butler/design_dashboard", agent_id: this.agent,
         mode: this.mode, page_id: pageId, profile: JSON.parse(profile), prompt,
+        ...(this.mode === "edit" && activeViewId ? {view_id: activeViewId} : {}),
         ...(this.conversationId ? {conversation_id: this.conversationId} : {}),
       });
       if (!this.isConnected || this.pageId !== pageId || editor._activeViewId !== activeViewId
@@ -94,7 +97,8 @@ class ButlerDesigner extends HTMLElement {
         );
         this.pageId = newPage?.screen_id || pageId;
         this.mode = "edit";
-        editor._applyDesignDraft(result.profile, editor._draft, pageId);
+        this.viewId = result.view_id || undefined;
+        editor._applyDesignDraft(result.profile, editor._draft, pageId, result.view_id);
       }
     } catch (error) {
       this.prompt = prompt;

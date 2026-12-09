@@ -1,4 +1,4 @@
-import "./biofects-butler-designer.js?v=2";
+import "./biofects-butler-designer.js?v=3";
 
 // Same placement rules as Android DashboardGrid: pinned panels reserve cells before automatic ones.
 function transferCanvasBinding(editor, from, to, bindingIndex, before = null, copy = false) {
@@ -392,11 +392,11 @@ class BiofectsButlerPanel extends HTMLElement {
       ${this._renderEditorDialog()}`;
   }
 
-  _applyDesignDraft(result, original, pageId) {
+  _applyDesignDraft(result, original, pageId, viewId) {
     const newPage = result.screens.find((page) => !original.screens.some((old) => old.screen_id === page.screen_id));
     this._draft = result;
     this._activeScreenId = newPage?.screen_id || pageId;
-    this._activeViewId = null;
+    this._activeViewId = viewId || null;
     this._activeSectionSlot = null;
     this._canvasCard = null;
     this._message = "AI draft ready to review. Save or publish from the designer.";
