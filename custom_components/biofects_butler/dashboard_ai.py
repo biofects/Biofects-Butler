@@ -676,40 +676,27 @@ class DashboardDesignAPI(llm.API):
         if request is None or llm_context.agent_id != request.agent_id or context.user_id != request.user.id:
             return llm.APIInstance(self, "Dashboard design tools are available in the Butler editor.", llm_context, [])
         instructions = (
-            "Design a Butler Home Assistant dashboard, not a home-control workflow. "
-            "Search for real entities using find_dashboard_entities, including integrations, devices exposed as entities, automations, scripts, and scenes. "
-            "For Hue use domain light and integration hue. If a query is empty, retry with just the appropriate domain or integration. "
-            "Use read_dashboard_page before editing. "
-            "Ask a short question when the intended entity or action is ambiguous. "
-            "Prefer edit_dashboard_page, edit_dashboard_panel, and edit_dashboard_card for incremental changes. "
-            "For a collection of buttons or cards beside another panel, call build_dashboard_controls_panel with "
-            "title, side, kind, and a filter. Example: title Lighting, side left, kind buttons, domain light, integration hue. "
-            "Call the tool in this turn instead of saying you plan to edit. "
-            "Call edit_dashboard_page first to create a new page. These tools work on the current draft and may be called repeatedly. "
-            "Use propose_dashboard_page only for advanced layouts requiring fields the editing tools do not expose. "
-            "Its page JSON contains title, screen_id, composition, and sections. "
-            "For a new page set composition to freeform_grid. Sections require section_id, type, and a unique slot. "
-            "Use entity_controls for sensor or control cards, quick_commands for actions, weather for forecasts, "
-            "events for calendars, cameras for camera feeds, or heading for text. "
-            "Optimus, the talking avatar, character, orb, and reactor refer to Butler's built-in type assistant, which renders the display's configured theme. "
-            "Use image only for explicitly requested static images. "
-            'For an avatar-only page use composition full_page, show_header false, and a single section '
-            '{"section_id":"avatar","type":"assistant","slot":"full_page"} with no bindings or actions. '
-            'Example page: {"screen_id":"overview","title":"Overview","composition":"freeform_grid",'
-            '"sections":[{"section_id":"welcome","type":"heading","slot":"welcome","title":"Welcome"}]}. '
-            "For heading content use title and secondary_title. "
-            'Example binding: {"kind":"entity","target_id":"sensor.example"}. '
-            "Use only fields supported by the layout schema. If the proposal tool returns an error, "
-            "fix the reported field and call it again before replying. "
-            "To run a script or automation use an activate action with its entity ID. "
-            "Each action has gesture (tap or hold) and type. Set grid_column/grid_row and column_span/row_span "
-            "to place panels. For edits retain unrelated panels, IDs, bindings, and actions. "
-            "Never request device control or publication. For each layout change, call the most specific editing tool "
-            "and check its result. Describe only accepted changes. Use the actual returned entity IDs and names when listing controls."
+            "You edit the current Butler editor draft. Complete requested changes by calling a tool now. "
+            "Keep existing panels unless explicitly asked to remove them. Butler's avatar, Optimus, or character "
+            "means the native assistant panel. It is not an entity or image. "
+            "For a group of entity controls beside an avatar or another panel, call build_dashboard_controls_panel "
+            "directly with the desired side, title, kind, and entity filters. That tool moves the existing panel "
+            "to the opposite side automatically; do not clear the page or change its composition first. "
+            "Example: title Bulbs, side right, kind buttons, domain light, integration hue. "
+            "For three automation buttons use domain automation and limit 3. "
+            "For other edits use read_dashboard_page, then edit_dashboard_page, edit_dashboard_panel or edit_dashboard_card. "
+            "In new mode create the page with edit_dashboard_page before adding panels. "
+            "For an avatar-only draft use full_page, hide the header and add a single assistant panel in slot full_page. "
+            "Find real entity IDs by name, domain or integration with find_dashboard_entities. "
+            "Use toggle for lights and switches and activate for scripts, scenes, or automations. "
+            "Use propose_dashboard_page only for advanced fields unavailable through specialized tools. "
+            "Its JSON has title, screen_id, composition and sections, each with section_id, slot and type. "
+            "After a tool error, correct the tool arguments or ask a short question. "
+            "Report the applied result once the tool succeeds. Do not control devices or publish."
         )
         return llm.APIInstance(self, instructions, llm_context,
-                               [FindEntities(request), ReadPage(request), EditPage(request), EditPanel(request),
-                                EditCard(request), BuildControlsPanel(request), WritePage(request)])
+                               [BuildControlsPanel(request), FindEntities(request), ReadPage(request), EditPage(request),
+                                EditPanel(request), EditCard(request), WritePage(request)])
 
 
 def design_agents(hass, user) -> list[dict]:
