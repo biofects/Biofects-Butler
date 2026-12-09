@@ -83,8 +83,8 @@ def apply_page(request: DesignRequest, text: str, known_entities: set[str]) -> d
 
 
 RENAME_PAGE_REQUEST = re.compile(
-    r"(?:please )?(?:rename (?:the |this |selected |current )?page"
-    r"|(?:change|set) (?:the |this )?page(?: name| title)) to (?P<title>.+)",
+    r"(?:please )?(?:rename (?P<source>.+?)"
+    r"|(?:change|set) (?:the |this )?(?:page(?: name| title)|title)) to (?P<title>.+)",
     re.IGNORECASE,
 )
 
@@ -96,12 +96,25 @@ def rename_page_draft(request: DesignRequest, prompt: str) -> tuple[dict, str] |
     page = next((page for page in request.profile["screens"] if page["screen_id"] == request.page_id), None)
     if page is None:
         raise ProfileValidationError("Select an existing page to rename")
-    title = match["title"].strip()
-    if len(title) >= 2 and (title[0], title[-1]) in {('"', '"'), ("'", "'"), ("“", "”")}:
-        title = title[1:-1].strip()
-    request.mode = "edit"
-    profile = apply_page(request, json.dumps({**page, "title": title}), set())
+    generic_source_names = {"page", "the page", "this page", "selected page", "current page",
+                            "title", "the title", "page title", "the page title"}
+    source = match["source"]
+    if source:
+        source = _unquote_title(source).casefold()
+        if source not in generic_source_names and source != page["title"].casefold():
+            raise ProfileValidationError(f'The selected page is "{page["title"]}". Select the page you want to rename.')
+    title = _unquote_title(match["title"])
+    profile = deepcopy(request.profile)
+    next(item for item in profile["screens"] if item["screen_id"] == request.page_id)["title"] = title
+    parse_dashboard_profile(profile)
     return profile, f"Renamed the selected page draft to {title}."
+
+
+def _unquote_title(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and (value[0], value[-1]) in {('"', '"'), ("'", "'"), ("“", "”")}:
+        return value[1:-1].strip()
+    return value
 
 
 AVATAR_ONLY_REQUEST = re.compile(
