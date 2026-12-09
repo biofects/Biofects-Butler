@@ -61,7 +61,7 @@ def apply_page(request: DesignRequest, text: str, known_entities: set[str]) -> d
             page["screen_id"] = f"{base}_{index}"
             index += 1
         page.pop("views", None)
-        page["composition"] = "freeform_grid"
+        page.setdefault("composition", "freeform_grid")
         pages.append(page)
     profile["layout_center"] = True
     validated = parse_dashboard_profile(profile).as_dict()
@@ -80,6 +80,36 @@ def apply_page(request: DesignRequest, text: str, known_entities: set[str]) -> d
     # The other pages retain their exact representation, including bindings and views.
     profile["screens"] = [result if p["screen_id"] == result["screen_id"] else p for p in pages]
     return profile
+
+
+AVATAR_ONLY_REQUEST = re.compile(
+    r"(?:please )?(?:(?:make|turn) (?P<current>this(?: page)?|the current page) (?:into )?"
+    r"(?:an avatar-only page|(?:a page )?with (?:just|only) (?:the )?(?:butler )?avatar)"
+    r"|(?:add|create|make) (?:me )?an avatar-only page"
+    r"|(?:just|only) (?:the )?(?:butler )?avatar)[.!]?",
+    re.IGNORECASE,
+)
+
+
+def avatar_only_draft(request: DesignRequest, prompt: str) -> dict | None:
+    """Use the native theme-aware assistant panel for an explicit avatar-only request."""
+    if not (match := AVATAR_ONLY_REQUEST.fullmatch(prompt)):
+        return None
+    if match["current"]:
+        request.mode = "edit"
+    selected = next((page for page in request.profile["screens"] if page["screen_id"] == request.page_id), None)
+    if request.mode == "edit" and selected is None:
+        raise ProfileValidationError("The selected page no longer exists")
+    page = {
+        "screen_id": "avatar",
+        "title": selected["title"] if request.mode == "edit" else "Avatar",
+        "composition": "full_page",
+        "show_header": False,
+        "sections": [{"section_id": "avatar", "type": "assistant", "slot": "full_page"}],
+    }
+    if request.mode == "edit" and "font_scale" in selected:
+        page["font_scale"] = selected["font_scale"]
+    return apply_page(request, json.dumps(page), set())
 
 
 class FindEntities(llm.Tool):
@@ -182,6 +212,10 @@ class DashboardDesignAPI(llm.API):
             "For a new page set composition to freeform_grid. Sections require section_id, type, and a unique slot. "
             "Use entity_controls for sensor or control cards, quick_commands for actions, weather for forecasts, "
             "events for calendars, cameras for camera feeds, or heading for text. "
+            "Butler's avatar, character, orb, and reactor use type assistant, which renders the display's configured theme. "
+            "Use image only for explicitly requested static images. "
+            'For an avatar-only page use composition full_page, show_header false, and a single section '
+            '{"section_id":"avatar","type":"assistant","slot":"full_page"} with no bindings or actions. '
             'Example page: {"screen_id":"overview","title":"Overview","composition":"freeform_grid",'
             '"sections":[{"section_id":"welcome","type":"heading","slot":"welcome","title":"Welcome"}]}. '
             "For heading content use title and secondary_title. "

@@ -711,7 +711,7 @@ class BiofectsButlerPanel extends HTMLElement {
   }
 
   _panelPreviewContent(section, screen, theme) {
-    if (screen.composition === "radial_command_overview" && section.slot === "reactor") {
+    if (section.type === "assistant" || (screen.composition === "radial_command_overview" && section.slot === "reactor")) {
       if (theme.split("__")[0] === "santa_claus") return `<span aria-hidden="true" style="font-size:2.5rem">🎅</span><strong>Santa Claus</strong><small>${theme.endsWith("__plain") ? "Plain background" : "North Pole"} · animated on display</small>`;
       if (theme.split("__")[0] === "pickle_rick") return `<img src="/biofects_butler_static/pickle-rick-picture.png" alt="Pickle Rick" style="height:80%;max-width:100%;object-fit:contain"><strong>Pickle Rick</strong><small>${PICKLE_RICK_BACKGROUNDS[theme.split("__")[1] || "plain"] || "Plain green"} · animated on display</small>`;
       if (theme.split("__")[0] === "futurama_bender") return `<img src="/biofects_butler_static/bender-picture.png" alt="Bender" style="height:80%;max-width:100%;object-fit:contain"><strong>Bender</strong><small>${BENDER_BACKGROUNDS[theme.split("__")[1] || "plain"] || "Plain teal"} · animated on display</small>`;

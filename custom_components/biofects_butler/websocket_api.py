@@ -215,7 +215,7 @@ async def websocket_design_dashboard(hass, connection, msg):
     from asyncio import timeout
     from homeassistant.components.conversation import async_converse
     from homeassistant.core import Context
-    from .dashboard_ai import REQUESTS, DesignRequest, design_agents
+    from .dashboard_ai import REQUESTS, DesignRequest, avatar_only_draft, design_agents
     from .profiles import parse_dashboard_profile
 
     agent = msg["agent_id"]
@@ -231,6 +231,23 @@ async def websocket_design_dashboard(hass, connection, msg):
     active = hass.data.setdefault(REQUESTS, {})
     if any(item.user.id == connection.user.id for item in active.values()):
         connection.send_error(msg["id"], "busy", "Wait for your current design request")
+        return
+    try:
+        avatar_profile = avatar_only_draft(request, msg["prompt"])
+    except ProfileValidationError as error:
+        _send_profile_error(connection, msg, error)
+        return
+    if avatar_profile is not None:
+        message = (
+            "Updated the selected page to show only the Butler avatar."
+            if request.mode == "edit"
+            else "Added a page with only the Butler avatar."
+        )
+        connection.send_result(msg["id"], {
+            "message": message,
+            "conversation_id": None,
+            "profile": avatar_profile,
+        })
         return
     context = Context(user_id=connection.user.id)
     active[context.id] = request
