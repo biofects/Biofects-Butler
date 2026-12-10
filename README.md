@@ -26,6 +26,12 @@ After setup, administrators can open **Butler Dashboards** from the Home Assista
 
 Use the Home Assistant integration and Android app at version **2.0.0** together to access the Layout Center. In **Butler Dashboards → Customize**, design pages, panels, cards, views and forms, then publish to your displays. Butler Design AI is optional and uses a compatible Home Assistant conversation agent configured with **Butler Dashboard Design**. It can edit drafts and import Home Assistant dashboards. [Android downloads](https://github.com/biofects/Biofects-Butler-Releases/releases/latest)
 
+## Butler Design AI
+
+Configure a dedicated, tool-capable **Local OpenAI** or **OpenAI Conversation** agent with **Butler Dashboard Design** as its only Home Assistant tool set. Open **Butler Dashboards → Customize** and use the chat beside the canvas. Select a page or view, describe the change, and review the draft before publishing.
+
+The agent can look up readable Home Assistant entities and registered actions, arrange panels, bind cards and buttons, and configure form fields and submit actions. To start with an existing dashboard, ask the agent to convert it, then choose **Import as draft**. You can also import manually through **Dashboard → Build from Home Assistant**. Custom Lovelace cards may need manual mapping.
+
 ## Optional Piper voices
 
 See the [Piper voice directory](piper-voices/) for setup instructions and ready-to-copy system prompts. Install each ONNX model and matching JSON config on your Piper service.
